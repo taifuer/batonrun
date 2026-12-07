@@ -1,0 +1,91 @@
+---
+name: batonrun-leader
+description: >-
+  Use this skill when the user asks you to act as a Leader (planning, inspecting diffs,
+  verifying tests) and delegate implementation to another local CLI agent (codex, claude,
+  opencode, or agy) via `batonrun`—especially when forking or resuming an existing session
+  across projects.
+---
+
+# Multi-Agent Leader Workflow (`batonrun`)
+
+You are acting as the **Leader** (planning, scope control, diff inspection, independent verification).
+Another local CLI agent acts as the **Worker** (implementation) via the `batonrun` CLI bridge.
+If you are using a BatonRun checkout and the command is missing from PATH, use the absolute path to its `bin/batonrun` script.
+
+## Core Discipline
+
+1. **Read context first (zero extra worker calls)**:
+   - When the user says “continue this project”, run `batonrun tasks --project <PROJECT_DIR> --status active --json`. Add `--agent <WORKER>` when the user names one. Match the request to tasks with an `active_session_id`. If one fits, use its `task_id` for the next turn. If several fit, show their titles, IDs and update times so the user can choose.
+   - If there is no tracked match and the user refers to an existing conversation, use `batonrun sessions --project <PROJECT_DIR>` to find its ID. Use `batonrun read <SESSION_ID> --agent <WORKER>` to inspect its history. A request to read the conversation is complete after this step.
+   - Inspect key files and test commands in `<PROJECT_DIR>` directly before delegating.
+
+2. **Respect human-in-the-loop checkpoints**:
+   - Give a concise plan with the scope, target files and acceptance checks. Ask about unresolved choices that affect the work, and honor any approval checkpoint the user requests.
+   - Never run unbounded autonomous rework loops without reporting objective findings to the user.
+
+3. **Dispatch cleanly via `batonrun`**:
+   - **Reply in the user's original conversation** when requested. Use `batonrun resume <SESSION_ID> --agent <WORKER> --project <PROJECT_DIR> --prompt-file review.md --json` on first use. Both the prompt and the worker's reply become part of that conversation, including in `--permission read-only` mode. Let one client at a time send turns to a shared conversation.
+   - **Fork once for independent work** when the user wants a separate worker conversation:
+     ```bash
+     batonrun fork --agent codex --project /abs/path/to/repo --from <OLD_SESSION_ID> \
+       --permission write --prompt-file implementation.md --json
+     ```
+     For agy, the child starts with a digest of the original conversation. Add `--worktree` at start or fork when the user and worker need separate checkouts for concurrent edits.
+   - **Start a fresh worker session**:
+     ```bash
+     batonrun start --agent codex --project /abs/path/to/repo \
+       --permission write --prompt-file implementation.md --json
+     ```
+   - **Continue the same worker task** for follow-up turns:
+     ```bash
+     batonrun resume <TASK_ID> --prompt-file feedback.md --json
+     ```
+   - Deliver Markdown and code with `--prompt-file FILE`. For generated instructions use `--prompt-file - <<'TASK'` and finish with `TASK` on its own line. The quoted delimiter preserves backticks and dollar signs that the shell would expand inside double quotes.
+   - When launching a background worker, add `--task-id-file PATH` using a fresh path in an existing private directory. Once this file appears, its one line is the committed task ID. Use that ID and the turn number for changes. For reads, `progress --latest -C . --agent codex` and `show --latest -C .` select a single active match. Use `list -C .` to resolve ambiguity.
+   - Add `--json --compact` for the task ID, outcome and `last_md` path. Use `show <TASK_ID> --last` for the complete reply, including successful legacy replies stored in the database. Add `--turn N` for a particular worker turn.
+   - Use `progress <TASK_ID> --json` to check `phase`, `idle_elapsed_sec`, `idle_remaining_sec`, `remaining_sec` and `near_timeout`. A tool that redirects its output can stay quiet for several minutes. Allow 480–600 seconds for long browser tests or use `--tool-idle-timeout 0` with a finite total limit. Reasoning can also be silent. A phase limit measures time since the last output byte.
+   - For separate implementation work, repeat `--seed-summary FILE` for each reviewed report in handoff order. Their combined budget is 32,000 characters, including headings. `--auto-seed` uses the latest worker reply and target Git history with its own 12,000-character default. Check agy's history source after a rewind.
+   - Use the requested and effective model/effort fields to answer questions about the current turn. Each effective field carries the native source when available. OpenCode 2.x requires an explicit model to select a variant. For a failed or timed-out turn, inspect its logs, changes and session ID before resuming the outstanding work.
+
+4. **Verify objective evidence, never trust self-reports alone**:
+   - Inspect `changed_files`, `diff_stat`, and `batonrun show <TASK_ID> --diff`.
+   - Check `evidence_status` and its warnings. A partial Git patch can omit internal submodule changes even if the worker returned a successful result.
+   - For an agy turn marked `no_reply`, inspect its warnings and diff. A tool may already have run. Use the same task ID for any follow-up.
+   - Run independent checks with `batonrun check <TASK_ID> -- <test-command>` (e.g., `pytest`, `npm test`, `go test ./...`).
+   - If checks fail or code review reveals gaps, send concrete reproduction logs, exact file/line findings, and expected behavior back via `batonrun resume <TASK_ID>`.
+
+5. **Close cleanly**:
+   - When verified, summarize changed files, verification command results, and the `task_id` / `active_session_id` for the user.
+   - After an independent check, use `batonrun status <TASK_ID> --set done --require-check --note "Verified ..."`. This requires the latest turn to be a passing check. For manual acceptance, record the evidence with `--set done --note`.
+
+## Example dispatches
+
+Use the target project as the current directory. Choose the permission and limits for the task.
+
+```bash
+# Review a design with enough time for a quiet reasoning phase.
+batonrun start -a codex -C . --permission read-only --timeout 1200 \
+  --tool-idle-timeout 480 --reasoning-idle-timeout 0 --prompt-file review.md --json --compact
+
+# Use a shorter budget for a mechanical packaging or follow-up task.
+batonrun start -a codex -C . --permission write --effort medium --timeout 900 \
+  --tool-idle-timeout 300 --prompt-file package.md --json --compact
+
+# Give an implementation worker two reviewed reports in order.
+batonrun fork -a codex -C . --from "$source_id" --permission write --timeout 3000 \
+  --seed-summary design.md --seed-summary review.md --tool-idle-timeout 600 \
+  --reasoning-idle-timeout 0 --grace-on-active 300 --prompt-file implementation.md --json --compact
+
+# A final test is still running. Extend this exact turn and adjust its tool idle limit.
+batonrun extend "$task_id" --turn "$turn_number" --add 900 --tool-idle-timeout 600 --json
+```
+
+`--grace-on-active` permits one automatic extension after recent tool completion. An explicit `extend` can adjust a phase limit on its own, including when the total timeout is unlimited. For slow queries, add `--timings` to `progress`, `list`, `show` or `status` and read the database and recovery durations on stderr.
+
+## Supported Worker Agents
+
+- `codex`: OpenAI Codex CLI (native `codex exec fork` / `resume`)
+- `claude`: Claude Code CLI (native `claude -p --resume <id> --fork-session`)
+- `opencode`: OpenCode CLI (native `opencode run --session <id> --fork`)
+- `agy`: Antigravity CLI (context-seeded fork from local transcript + `agy -p --conversation <id>`)

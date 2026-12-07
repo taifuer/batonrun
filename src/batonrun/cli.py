@@ -1,0 +1,792 @@
+"""Command-line interface for batonrun."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import sqlite3
+import sys
+import time
+from dataclasses import asdict
+from importlib.resources import files
+from pathlib import Path
+from typing import Any, TextIO
+
+from batonrun import __version__
+from batonrun.adapters import SUPPORTED_AGENTS
+from batonrun.adapters.base import format_transcript_markdown
+from batonrun.models import MANUAL_SEED_CHARS, PERMISSION_MODES, TASK_STATUSES, TaskRecord, TurnRecord, display_text
+from batonrun.service import BatonrunService, ExecutionReport
+from batonrun.state import StateStore
+
+
+def _read_prompt(prompt: str | None, prompt_file: str | None) -> str:
+    if prompt and prompt_file:
+        raise ValueError("Specify either --prompt or --prompt-file, not both.")
+    if prompt_file:
+        if prompt_file == "-":
+            text = sys.stdin.read()
+        else:
+            text = Path(prompt_file).expanduser().read_text(encoding="utf-8")
+    elif prompt == "-":
+        text = sys.stdin.read()
+    elif prompt is not None:
+        text = prompt
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        raise ValueError("Missing prompt. Provide --prompt, --prompt-file, or pipe via stdin.")
+
+    text = text.strip()
+    if not text:
+        raise ValueError("Prompt text is empty.")
+    return text
+
+
+def _print_text(text: str, *, file: TextIO | None = None, end: str = "\n") -> None:
+    print(display_text(text), file=file, end=end)
+
+
+def _read_seed_summaries(paths: list[Path], budget: int | None) -> str | None:
+    if not paths:
+        return None
+    limit = MANUAL_SEED_CHARS if budget is None else budget
+    parts = []
+    length = 0
+    for path in paths:
+        heading = f"## {path.name}\n\n" if len(paths) > 1 else ""
+        length += len(heading) + (2 if parts else 0)
+        with path.open(encoding="utf-8") as stream:
+            body = stream.read(max(0, limit - length) + 1) if limit > 0 else stream.read()
+        length += len(body)
+        if limit > 0 and length > limit:
+            raise ValueError(f"Summary exceeds --seed-max-chars {limit} at {path}. Increase the combined budget.")
+        if not body.strip():
+            raise ValueError(f"Empty seed summary: {path}")
+        parts.append(heading + body)
+    return "\n\n".join(parts)
+
+
+def _print_json(data: Any, *, compact: bool = False) -> None:
+    options = {"separators": (",", ":")} if compact else {"indent": 2}
+    _print_text(json.dumps(data, ensure_ascii=False, **options))
+
+
+def _preview(text: str, limit: int, *, tail: bool = False) -> str:
+    if len(text) <= limit:
+        return text
+    return "…" + text[-(limit - 1):] if tail else text[:limit - 1] + "…"
+
+
+def _print_model_settings(values: dict[str, Any], indent: str = "") -> None:
+    for field in ("model", "effort"):
+        requested = values.get("requested_" + field)
+        effective = values.get("effective_" + field)
+        if requested is not None or effective is not None:
+            source = values.get("effective_" + field + "_source")
+            detail = f"{effective} ({source})" if effective is not None else "unreported"
+            _print_text(f"{indent}{field}: {detail}" + (f", requested {requested}" if requested else ""))
+
+
+def _compact_turn(task: TaskRecord, turn: TurnRecord | None) -> dict[str, Any]:
+    data = {"task_id": task.task_id, "task_status": task.status, "agent": task.agent,
+            "active_session_id": task.active_session_id, "turn_number": None}
+    if turn is not None:
+        path = turn.reply_path()
+        data.update(turn_number=turn.turn_number, action=turn.action, session_id=turn.session_id_after,
+                    status=turn.status, exit_code=None if turn.status == "running" else turn.exit_code,
+                    duration_sec=turn.duration_sec, timeout_reason=turn.timeout_reason,
+                    summary=_preview(turn.summary, 420, tail=turn.action == "check"), changed_count=len(turn.changed_files),
+                    evidence_status=turn.evidence_status, diff_file=turn.diff_file, stdout_log=turn.stdout_log,
+                    stderr_log=turn.stderr_log, last_md=str(path) if path else None, **asdict(turn.model_settings),
+                    errors=[_preview(s, 150) for s in turn.errors[:2]], error_count=len(turn.errors),
+                    warnings=[_preview(s, 150) for s in turn.warnings[:2]], warning_count=len(turn.warnings))
+    return data
+
+
+def _print_report(report: ExecutionReport, *, as_json: bool, compact: bool = False) -> None:
+    if as_json:
+        data = _compact_turn(report.task, report.turn) if compact else report.to_dict()
+        _print_json(data, compact=compact)
+        return
+    t = report.task
+    turn = report.turn
+    ev = report.evidence
+    _print_text(f"Task:       {t.task_id} ({t.title})")
+    _print_text(f"Agent:      {turn.agent}  |  Action: {turn.action}" + (f" ({turn.fork_mode})" if turn.fork_mode else ""))
+    _print_text(f"Status:     {turn.status} (exit={turn.exit_code}, {turn.duration_sec}s)")
+    _print_model_settings(asdict(turn.model_settings))
+    _print_text(f"Project:    {t.project_dir}")
+    _print_text(f"Workdir:    {t.workdir} [{t.isolation}]" + (f" (branch={t.worktree_branch})" if t.worktree_branch else ""))
+    if turn.session_id_before and turn.session_id_before != turn.session_id_after:
+        _print_text(f"Session:    {turn.session_id_before} -> {turn.session_id_after or '(none)'}")
+    else:
+        _print_text(f"Session:    {turn.session_id_after or '(none)'}")
+    if turn.usage:
+        _print_text(f"Usage:      {json.dumps(turn.usage, ensure_ascii=False)} ({turn.usage_context()['scope']})")
+    if ev.is_git_repo:
+        _print_text(f"Changed:    {len(ev.changed_files)} file(s) in this turn")
+        if ev.changed_files:
+            for f in ev.changed_files[:20]:
+                _print_text(f"  - {f}")
+            if len(ev.changed_files) > 20:
+                _print_text(f"  ... (+{len(ev.changed_files) - 20} more)")
+        if ev.diff_stat:
+            print("Diff Stat:")
+            for line in ev.diff_stat.splitlines():
+                _print_text(f"  {line}")
+        if ev.diff_file:
+            _print_text(f"Diff Patch: {ev.diff_file}")
+    if turn.stdout_log:
+        _print_text(f"Logs:       stdout={turn.stdout_log}")
+        if turn.stderr_log:
+            _print_text(f"            stderr={turn.stderr_log}")
+    for w in turn.warnings:
+        _print_text(f"WARNING:    {w}")
+    for e in turn.errors:
+        _print_text(f"ERROR:      {e}")
+    print("\n--- Worker Summary ---")
+    if turn.status == "no_reply":
+        print("No final reply was recorded. Review this turn's warnings and changes before retrying.")
+    else:
+        _print_text(turn.summary or "(empty)")
+
+
+def _seconds(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("seconds must be finite and nonnegative")
+    return seconds
+
+
+def _add_time_limits(parser: argparse.ArgumentParser, default: int) -> None:
+    parser.add_argument("--timeout", type=_seconds, default=default,
+                        help=f"Total seconds for lock wait and execution (default: {default}, 0 disables)")
+    parser.add_argument("--lock-wait", type=_seconds, help="Maximum seconds to wait for the workdir (default: 10)")
+    parser.add_argument("--idle-timeout", type=_seconds, default=0,
+                        help="Stop after this many seconds without worker output (default: disabled)")
+    parser.add_argument("--tool-idle-timeout", type=_seconds,
+                        help="Idle seconds during a tool or check (inherits --idle-timeout). Redirected tests can be "
+                             "silent for minutes. Allow 480–600s or use 0 to disable this phase limit.")
+
+
+def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--prompt", "-m", help="Prompt text (or '-' to read from stdin)")
+    parser.add_argument("--prompt-file", "-f", help="Read literal Markdown/code from a file, or '-' for stdin")
+    parser.add_argument(
+        "--permission",
+        choices=PERMISSION_MODES,
+        default="write",
+        help="Unified permission level mapped to each CLI (default: write)",
+    )
+    parser.add_argument("--model", help="Override model passed to the worker CLI")
+    parser.add_argument("--effort", help="Native reasoning effort or OpenCode variant (OpenCode requires --model)")
+    parser.add_argument(
+        "--add-dir",
+        action="append",
+        default=[],
+        help="Additional directory to expose to the worker CLI (repeatable)",
+    )
+    parser.add_argument("--output-schema", help="JSON schema path or string for structured final output")
+    parser.add_argument(
+        "--extra-arg",
+        action="append",
+        default=[],
+        help="Raw extra argument passed through to the underlying CLI (repeatable)",
+    )
+    _add_time_limits(parser, 1800)
+    parser.add_argument("--reasoning-idle-timeout", type=_seconds,
+                        help="Idle seconds with no reported active tool. High effort can be silent for 3–5 minutes. "
+                             "Defaults to --idle-timeout; 0 disables this phase limit.")
+    parser.add_argument("--grace-on-active", type=_seconds, default=0,
+                        help="One total-time extension after a tool finishes in the last 30s: at expiry, or in the last 120s with another tool active")
+    parser.add_argument("--stream", action="store_true", help="Mirror worker stderr progress live")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    parser.add_argument("--compact", action="store_true", help="With --json, print a short result for the leader")
+
+
+def _install_skill(target: str) -> dict[str, Any]:
+    src = files("batonrun").joinpath("skills", "batonrun-leader", "SKILL.md")
+    if not src.is_file():  # Direct checkout or editable install.
+        src = Path(__file__).resolve().parents[2] / "skills" / "batonrun-leader" / "SKILL.md"
+    template = src.read_bytes()
+
+    home = Path.home()
+    targets_map = {
+        "agy": home / ".gemini" / "config" / "skills" / "batonrun-leader" / "SKILL.md",
+        "claude": home / ".claude" / "skills" / "batonrun-leader" / "SKILL.md",
+        "codex": home / ".codex" / "skills" / "batonrun-leader" / "SKILL.md",
+        "opencode": home / ".config" / "opencode" / "skills" / "batonrun-leader" / "SKILL.md",
+    }
+    selected = list(targets_map.keys()) if target == "all" else [target]
+    installed: list[str] = []
+    for key in selected:
+        dst = targets_map[key]
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(template)
+        installed.append(str(dst))
+    return {"source": str(src), "installed": installed}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="batonrun",
+        description="Lightweight multi-agent CLI handoff, session fork/resume, and evidence bridge.",
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Check installed agent CLIs (codex, agy, claude, opencode) and git")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON")
+    p_doc.add_argument("--auth", action="store_true", help="Check login or credential status through each native CLI")
+    p_doc.add_argument("--permissions", action="store_true",
+                       help="Inspect local state modes and report paths with group or other access")
+
+    # sessions
+    p_sess = sub.add_parser("sessions", help="List discoverable local sessions across agent CLIs")
+    p_sess.add_argument("--agent", choices=("all", *SUPPORTED_AGENTS), default="all")
+    p_sess.add_argument("--project", "-C", help="Filter sessions by project working directory")
+    p_sess.add_argument("--limit", type=int, default=20)
+    p_sess.add_argument("--json", action="store_true")
+
+    # read
+    p_read = sub.add_parser("read", help="Read and distill an existing local CLI session (zero model calls)")
+    p_read.add_argument("session_id", help="Session ID (or unambiguous prefix)")
+    p_read.add_argument("--agent", choices=("auto", *SUPPORTED_AGENTS), default="auto")
+    p_read.add_argument("--last-turns", type=int, default=20, help="Keep last N turns (default: 20)")
+    p_read.add_argument("--max-chars", type=int, default=12000, help="Max total text chars (default: 12000)")
+    p_read.add_argument("--json", action="store_true")
+
+    # start
+    p_start = sub.add_parser("start", help="Start a new tracked worker session")
+    p_start.add_argument("--agent", "-a", required=True, choices=SUPPORTED_AGENTS)
+    p_start.add_argument("--project", "-C", required=True, help="Target project directory")
+    p_start.add_argument("--title", "-t", help="Short human-readable task title")
+    p_start.add_argument(
+        "--worktree",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        help="Optional: isolate edits in a managed git worktree (optionally pass branch name)",
+    )
+    _add_common_run_args(p_start)
+
+    # fork
+    p_fork = sub.add_parser("fork", help="Fork an existing CLI session into a new tracked task")
+    p_fork.add_argument("--agent", "-a", required=True, choices=SUPPORTED_AGENTS)
+    p_fork.add_argument("--project", "-C", required=True, help="Target project directory")
+    p_fork.add_argument("--from", dest="source_session_id", required=True, help="Existing session ID to fork")
+    p_fork.add_argument("--title", "-t", help="Short human-readable task title")
+    p_fork.add_argument(
+        "--worktree",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        help="Optional: isolate edits in a managed git worktree (optionally pass branch name)",
+    )
+    p_fork.add_argument(
+        "--strict-native-fork",
+        action="store_true",
+        help="Fail instead of falling back to context-seeded fork when a CLI lacks native headless fork (e.g. agy)",
+    )
+    p_fork.add_argument(
+        "--seed-max-chars",
+        type=int,
+        help="Combined character budget (default: 32000 for reviewed files, 12000 for automatic context)",
+    )
+    p_fork.add_argument("--seed-summary", type=Path, metavar="FILE", action="append", default=[],
+                        help="Reviewed UTF-8 summary. Repeat to combine files in the supplied order")
+    p_fork.add_argument("--auto-seed", action="store_true",
+                        help="Start an independent child with the source worker reply and target Git history")
+    _add_common_run_args(p_fork)
+    for dispatch in (p_start, p_fork):
+        dispatch.add_argument("--task-id-file", type=Path, metavar="PATH",
+                              help="Create this new file with the task ID as soon as the first turn is registered")
+
+    # resume
+    p_res = sub.add_parser("resume", help="Continue a tracked batonrun task (or raw external session ID)")
+    p_res.add_argument("target", help="Batonrun task ID (e.g. t_abcd1234) or raw CLI session ID")
+    p_res.add_argument("--agent", "-a", choices=SUPPORTED_AGENTS, help="Required only for untracked raw session IDs if auto-detect fails")
+    p_res.add_argument("--project", "-C", help="Required only for untracked raw session IDs without stored cwd")
+    p_res.add_argument("--title", "-t", help="Title if enrolling an untracked raw session ID")
+    p_res.add_argument("--reopen", action="store_true", help="Reopen a completed task even for a read-only follow-up")
+    _add_common_run_args(p_res)
+
+    # tasks
+    p_tasks = sub.add_parser("tasks", aliases=["list"], help="List tracked multi-project batonrun tasks")
+    p_tasks.add_argument("--project", "-C", help="Filter by project directory")
+    p_tasks.add_argument("--agent", "-a", choices=SUPPORTED_AGENTS)
+    p_tasks.add_argument("--status", choices=("all", *TASK_STATUSES), default="active")
+    p_tasks.add_argument("--limit", type=int, default=50)
+    p_tasks.add_argument("--json", action="store_true")
+
+    # show
+    p_show = sub.add_parser("show", aliases=["inspect"], help="Inspect task details, replies, diff patch, or raw logs")
+    p_show.add_argument("--turn", type=int, help="Specific turn number (defaults to latest for --diff/--log)")
+    view = p_show.add_mutually_exclusive_group()
+    view.add_argument("--diff", action="store_true", help="Print saved diff patch for the turn")
+    view.add_argument("--log", action="store_true", help="Print raw stdout log for the turn")
+    view.add_argument("--last", "--last-md", action="store_true", help="Print the latest worker reply or select --turn N")
+    p_show.add_argument("--json", action="store_true")
+    view.add_argument("--compact", action="store_true", help="With --json, summarize the selected or latest turn")
+
+    p_progress = sub.add_parser("progress", help="Read current activity or the last completed turn")
+    for reader in (p_show, p_progress):
+        target = reader.add_mutually_exclusive_group(required=True)
+        target.add_argument("task_id", nargs="?", help="Task ID or unambiguous prefix")
+        target.add_argument("--latest", action="store_true", help="Select the only active task in this project")
+        reader.add_argument("--project", "-C", help="Project for --latest (default: current directory)")
+        reader.add_argument("--agent", "-a", choices=SUPPORTED_AGENTS, help="Narrow --latest to this worker")
+    p_progress.add_argument("--json", action="store_true")
+
+    p_extend = sub.add_parser("extend", help="Extend the current worker or check without restarting it")
+    p_extend.add_argument("task_id")
+    p_extend.add_argument("--add", type=_seconds, help="Positive number of seconds to add to the total deadline")
+    p_extend.add_argument("--tool-idle-timeout", type=_seconds, help="Set tool idle limit for this turn (0 disables)")
+    p_extend.add_argument("--reasoning-idle-timeout", type=_seconds, help="Set reasoning idle limit for this turn (0 disables)")
+    p_extend.add_argument("--turn", type=int, help="Only extend if this exact turn is still running")
+    p_extend.add_argument("--json", action="store_true")
+
+    # status
+    p_stat = sub.add_parser("status", help="Update task status or append a Leader review note")
+    p_stat.add_argument("task_id", help="Batonrun task ID (or prefix)")
+    status = p_stat.add_mutually_exclusive_group()
+    status.add_argument("status_value", metavar="STATUS", nargs="?", choices=TASK_STATUSES, help="New task status")
+    status.add_argument("--set", dest="new_status", choices=TASK_STATUSES, help="Set task status")
+    p_stat.add_argument("--note", help="Append a timestamped note to the task")
+    p_stat.add_argument("--require-check", action="store_true", help="Only mark done if the latest turn is a passing check")
+    p_stat.add_argument("--json", action="store_true")
+    for command in (p_tasks, p_progress, p_stat, p_show):
+        command.add_argument("--timings", action="store_true", help="Write command, database and recovery timings to stderr")
+
+    # check
+    p_chk = sub.add_parser("check", help="Run an independent verification command in the task workdir")
+    p_chk.add_argument("task_id", help="Batonrun task ID (or prefix)")
+    _add_time_limits(p_chk, 600)
+    p_chk.add_argument("--stream", action="store_true")
+    p_chk.add_argument("--json", action="store_true")
+    p_chk.add_argument("--compact", action="store_true", help="With --json, print a short verification result")
+    p_chk.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (prefix with '--')")
+
+    # worktree-cleanup
+    p_wt = sub.add_parser("worktree-cleanup", help="Remove a batonrun-managed git worktree")
+    p_wt.add_argument("task_id", help="Batonrun task ID")
+    p_wt.add_argument("--force", action="store_true")
+    p_wt.add_argument("--json", action="store_true")
+
+    # install-skill
+    p_sk = sub.add_parser("install-skill", help="Install the bundled batonrun-leader SKILL.md for local agent CLIs")
+    p_sk.add_argument("--target", choices=("agy", "claude", "codex", "opencode", "all"), default="agy")
+    p_sk.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.monotonic()
+    parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # REMAINDER preserves arbitrary child flags. Accept bridge flags directly
+    # after the task ID as well, stopping at the first child argument or "--".
+    if len(argv) >= 3 and argv[0] == "check" and not argv[1].startswith("-"):
+        end = 2
+        while end < len(argv):
+            option, equals, _ = argv[end].partition("=")
+            if option in ("--json", "--compact", "--stream"):
+                end += 1
+            elif option in ("--timeout", "--lock-wait", "--idle-timeout", "--tool-idle-timeout"):
+                end += 1 if equals else 2
+            else:
+                break
+        argv = ["check", *argv[2:end], argv[1], *argv[end:]]
+    args = parser.parse_args(argv)
+    metadata = args.command in ("progress", "tasks", "list", "status", "extend", "show", "inspect")
+    service = BatonrunService(StateStore(busy_timeout=1.0 if metadata else 30.0))
+
+    try:
+        if args.command in ("progress", "show", "inspect"):
+            if args.latest:
+                scope = args.project or "."
+                matches = service.store.list_tasks(project_dir=scope, agent=args.agent, limit=2)
+                if not matches:
+                    raise ValueError(f"No active task for {scope} with the selected worker filter.")
+                if len(matches) > 1:
+                    ids = ", ".join(t.task_id for t in matches)
+                    raise ValueError(f"Multiple active tasks for {scope} ({ids}). Select an explicit task ID.")
+                args.task_id = matches[0].task_id
+            elif args.project or args.agent:
+                raise ValueError("--project and --agent select a task only with --latest.")
+        if getattr(args, "compact", False) and (
+            not args.json or getattr(args, "log", False) or getattr(args, "diff", False)
+        ):
+            raise ValueError("--compact requires JSON output. Use --json without --log or --diff.")
+        if args.command == "doctor":
+            data = service.doctor(auth=args.auth, permissions=args.permissions)
+            if args.json:
+                _print_json(data)
+            else:
+                _print_text(f"Batonrun Home: {data['batonrun_home']}")
+                _print_text(f"State DB:      {data['db_path']}")
+                if args.permissions:
+                    check = data["permissions"]
+                    _print_text(f"State permissions: {check['status']} ({check['issue_count']} to review, {check['checked']} checked)")
+                    for entry in check["examples"]:
+                        _print_text(f"  {entry['detail']}  {entry['path']}")
+                g = data["git"]
+                _print_text(f"git:        {'OK' if g['available'] else 'MISSING'} ({g['path'] or '-'})")
+                print("\nAgent CLIs:")
+                for a in data["agents"]:
+                    flag = "OK" if a["available"] else "UNAVAILABLE"
+                    fork_tag = "native-fork" if a["supports_native_fork"] else "context-seed-fork"
+                    ver = a["version"] or a["error"] or "-"
+                    _print_text(
+                        f"  - {a['agent']:<9} [{flag:<11}] ({fork_tag})  {ver}"
+                        f"  | sessions={'yes' if a['session_dir_exists'] else 'no'} ({a['session_dir']})"
+                    )
+                    if args.auth:
+                        _print_text(f"    auth: {a['auth']['status']} ({a['auth']['check']})")
+            return int(args.permissions and data["permissions"]["status"] == "review")
+
+        if args.command == "sessions":
+            sessions = service.list_sessions(
+                agent=args.agent, project_dir=args.project, limit=args.limit,
+                on_warning=lambda message: _print_text(f"WARNING: {message}", file=sys.stderr),
+            )
+            if args.json:
+                _print_json([s.to_dict() for s in sessions])
+            elif not sessions:
+                print("No local sessions found matching filter.")
+            else:
+                for s in sessions:
+                    lock = " [LOCKED]" if s.locked else ""
+                    _print_text(
+                        f"{s.agent:<8} {s.session_id}  {s.updated_at or '-':<20}{lock}"
+                    )
+                    if s.cwd:
+                        _print_text(f"         cwd:   {s.cwd}")
+                    if s.title:
+                        _print_text(f"         title: {s.title}")
+            return 0
+
+        if args.command == "read":
+            transcript = service.read_session(
+                args.session_id,
+                agent=args.agent,
+                last_turns=args.last_turns,
+                max_chars=args.max_chars,
+            )
+            if args.json:
+                _print_json(transcript.to_dict())
+            else:
+                _print_text(format_transcript_markdown(transcript), end="")
+            return 0
+
+        if args.command == "start":
+            prompt = _read_prompt(args.prompt, args.prompt_file)
+            use_wt = args.worktree is not None
+            wt_branch = None if args.worktree in (None, "__AUTO__") else args.worktree
+            report = service.start_task(
+                agent=args.agent,
+                project_dir=args.project,
+                prompt=prompt,
+                title=args.title,
+                task_id_file=args.task_id_file,
+                permission=args.permission,
+                model=args.model,
+                effort=args.effort,
+                add_dirs=args.add_dir,
+                output_schema=args.output_schema,
+                extra_args=args.extra_arg,
+                use_worktree=use_wt,
+                worktree_branch=wt_branch,
+                timeout_sec=args.timeout,
+                idle_timeout_sec=args.idle_timeout,
+                tool_idle_timeout_sec=args.tool_idle_timeout,
+                reasoning_idle_timeout_sec=args.reasoning_idle_timeout,
+                grace_on_active_sec=args.grace_on_active,
+                lock_wait_sec=args.lock_wait,
+                stream_stderr=args.stream,
+            )
+            _print_report(report, as_json=args.json, compact=args.compact)
+            return 0 if report.turn.status == "ok" else 1
+
+        if args.command == "fork":
+            prompt = _read_prompt(args.prompt, args.prompt_file)
+            use_wt = args.worktree is not None
+            wt_branch = None if args.worktree in (None, "__AUTO__") else args.worktree
+            report = service.fork_task(
+                agent=args.agent,
+                project_dir=args.project,
+                source_session_id=args.source_session_id,
+                task_id_file=args.task_id_file,
+                prompt=prompt,
+                title=args.title,
+                permission=args.permission,
+                model=args.model,
+                effort=args.effort,
+                add_dirs=args.add_dir,
+                output_schema=args.output_schema,
+                extra_args=args.extra_arg,
+                use_worktree=use_wt,
+                worktree_branch=wt_branch,
+                timeout_sec=args.timeout,
+                idle_timeout_sec=args.idle_timeout,
+                tool_idle_timeout_sec=args.tool_idle_timeout,
+                reasoning_idle_timeout_sec=args.reasoning_idle_timeout,
+                grace_on_active_sec=args.grace_on_active,
+                lock_wait_sec=args.lock_wait,
+                stream_stderr=args.stream,
+                strict_native_fork=args.strict_native_fork,
+                seed_max_chars=args.seed_max_chars, auto_seed=args.auto_seed,
+                seed_summary=_read_seed_summaries(args.seed_summary, args.seed_max_chars),
+            )
+            _print_report(report, as_json=args.json, compact=args.compact)
+            return 0 if report.turn.status == "ok" else 1
+
+        if args.command == "resume":
+            prompt = _read_prompt(args.prompt, args.prompt_file)
+            report = service.resume_task(
+                args.target,
+                prompt=prompt,
+                agent=args.agent,
+                project_dir=args.project,
+                title=args.title,
+                permission=args.permission,
+                model=args.model,
+                effort=args.effort,
+                add_dirs=args.add_dir,
+                output_schema=args.output_schema,
+                extra_args=args.extra_arg,
+                timeout_sec=args.timeout,
+                idle_timeout_sec=args.idle_timeout,
+                tool_idle_timeout_sec=args.tool_idle_timeout,
+                reasoning_idle_timeout_sec=args.reasoning_idle_timeout,
+                grace_on_active_sec=args.grace_on_active,
+                lock_wait_sec=args.lock_wait,
+                stream_stderr=args.stream,
+                reopen=args.reopen,
+            )
+            _print_report(report, as_json=args.json, compact=args.compact)
+            return 0 if report.turn.status == "ok" else 1
+
+        if args.command == "progress":
+            progress = service.progress(args.task_id)
+            if args.json:
+                _print_json(progress)
+            else:
+                _print_text(f"{progress['task_id']}  turn={progress['turn_number']}  "
+                      f"{progress['status']}  elapsed={progress['elapsed_sec']}s")
+                _print_model_settings(progress)
+                if progress["phase"]:
+                    idle_left = progress["idle_remaining_sec"]
+                    idle = "idle limit disabled" if idle_left is None else f"{idle_left}s until idle timeout"
+                    _print_text(f"Phase: {progress['phase']}  silent {progress['idle_elapsed_sec']}s  {idle}")
+                if progress["near_timeout"]:
+                    _print_text("Total deadline is within 90s.")
+                if progress.get("current_tool"):
+                    elapsed = progress["current_tool_elapsed_sec"]
+                    _print_text(f"Tool: {progress['current_tool']}" + (f" ({elapsed}s)" if elapsed is not None else ""))
+                if progress["remaining_sec"] is not None or progress["reconnect_count"]:
+                    _print_text(f"Remaining: {progress['remaining_sec']}s  Reconnects: {progress['reconnect_count']}"
+                                if progress["remaining_sec"] is not None else f"Reconnects: {progress['reconnect_count']}")
+                if progress.get("events_seen") or progress.get("tools_completed"):
+                    scope = " in recent log" if progress.get("truncated") else ""
+                    _print_text(f"Tools completed{scope}: {progress['tools_completed']}")
+                if progress.get("last_activity") or progress.get("last_activity_at"):
+                    _print_text(f"Last activity: {progress.get('last_activity_at') or ''}  {progress['last_activity']}")
+                if progress.get("stdout_log"):
+                    _print_text(f"Log: {progress['stdout_log']}")
+            return 0
+
+        if args.command == "extend":
+            result = service.extend(args.task_id, args.add, args.turn, tool_idle=args.tool_idle_timeout,
+                                    reasoning_idle=args.reasoning_idle_timeout)
+            if args.json:
+                _print_json(result)
+            else:
+                remaining = result["remaining_sec"]
+                _print_text(f"{result['task_id']} turn {result['turn_number']}  "
+                            + (f"{remaining}s remaining" if remaining is not None else "unlimited total time"))
+                for phase in ("tool", "reasoning"):
+                    if getattr(args, phase + "_idle_timeout") is not None:
+                        _print_text(f"{phase} idle limit: {result[phase + '_idle_timeout_sec']}s (0 disables)")
+            return 0
+
+        if args.command in ("tasks", "list"):
+            tasks = service.store.list_tasks(
+                project_dir=args.project,
+                agent=args.agent,
+                status=args.status,
+                limit=args.limit,
+            )
+            if args.json:
+                _print_json([t.to_dict() for t in tasks])
+            elif not tasks:
+                print("No tracked tasks found.")
+            else:
+                for t in tasks:
+                    _print_text(
+                        f"{t.task_id}  [{t.status:<8}]  {t.agent:<8} turns={t.turns_count:<2}  {t.updated_at}  {t.title}"
+                    )
+                    _print_text(f"          project: {t.project_dir} ({t.isolation})")
+                    if t.workdir != t.project_dir:
+                        _print_text(f"          workdir: {t.workdir} (branch={t.worktree_branch})")
+                    sess_str = t.active_session_id or "(none)"
+                    if t.source_session_id and t.source_session_id != t.active_session_id:
+                        sess_str = f"{t.source_session_id} -> {sess_str}"
+                    _print_text(f"          session: {sess_str}")
+            return 0
+
+        if args.command in ("show", "inspect"):
+            if args.last:
+                reply = service.last_reply(args.task_id, args.turn)
+                if args.json:
+                    _print_json(reply)
+                else:
+                    for warning in reply["warnings"]:
+                        _print_text(f"WARNING: {warning}", file=sys.stderr)
+                    if reply["report"] is None:
+                        _print_text(f"No final worker reply for turn {reply['turn_number']} ({reply['action']}, {reply['status']}).",
+                                    file=sys.stderr)
+                    else:
+                        _print_text(reply["report"], end="" if reply["report"].endswith("\n") else "\n")
+                return 0 if reply["report"] is not None else 1
+            task = service.store.get_task(args.task_id)
+            if task is None:
+                raise KeyError(f"Task not found: {args.task_id}")
+            one_turn = args.turn is not None or args.diff or args.log or args.compact
+            if one_turn:
+                selected_turn = service.store.get_turn(task.task_id, args.turn)
+                if selected_turn is None and args.turn is not None:
+                    raise ValueError(f"Turn {args.turn} does not exist for task {task.task_id}.")
+                turns = [selected_turn] if selected_turn else []
+            else:
+                selected_turn = None
+                turns = service.store.list_turns(task.task_id)
+            if selected_turn and (args.log or args.diff):
+                for warning in selected_turn.warnings:
+                    _print_text(f"WARNING: {warning}", file=sys.stderr)
+            if args.diff:
+                if selected_turn is None or not selected_turn.diff_file:
+                    print("No diff file recorded for this turn.")
+                    return 0
+                with Path(selected_turn.diff_file).open("rb") as patch:
+                    output = getattr(sys.stdout, "buffer", None)
+                    if output is None:
+                        sys.stdout.write(patch.read().decode("utf-8", errors="replace"))
+                    else:
+                        shutil.copyfileobj(patch, output)
+                return 0
+            if args.log:
+                if selected_turn is None or not selected_turn.stdout_log:
+                    print("No stdout log recorded for this turn.")
+                    return 0
+                with Path(selected_turn.stdout_log).open(encoding="utf-8", errors="replace") as log:
+                    shutil.copyfileobj(log, sys.stdout)
+                return 0
+            if args.compact:
+                _print_json(_compact_turn(task, selected_turn), compact=True)
+                return 0
+            if args.json:
+                _print_json({"task": task.to_dict(), "turns": [x.to_dict() for x in turns]})
+                return 0
+            _print_text(f"Task:       {task.task_id} ({task.title})")
+            _print_text(f"Status:     {task.status}  |  Agent: {task.agent}  |  Isolation: {task.isolation}")
+            _print_text(f"Project:    {task.project_dir}")
+            _print_text(f"Workdir:    {task.workdir}" + (f" (branch={task.worktree_branch})" if task.worktree_branch else ""))
+            _print_text(f"Source ID:  {task.source_session_id or '-'}")
+            _print_text(f"Active ID:  {task.active_session_id or '-'}")
+            if task.notes:
+                _print_text(f"Notes:\n{task.notes}")
+            _print_text(f"\nTurns ({len(turns)}):")
+            for tr in turns:
+                _print_text(
+                    f"  #{tr.turn_number:02d} [{tr.action:<6}] {tr.status:<7} exit={tr.exit_code} "
+                    f"{tr.duration_sec}s changed={len(tr.changed_files)} session={tr.session_id_after or '-'}"
+                )
+                _print_model_settings(asdict(tr.model_settings), indent="      ")
+                first_line = (tr.summary.splitlines()[0] if tr.summary else "")[:120]
+                if first_line:
+                    _print_text(f"      summary: {first_line}")
+                for warning in tr.warnings:
+                    _print_text(f"      warning: {warning}")
+            return 0
+
+        if args.command == "status":
+            args.new_status = args.new_status or args.status_value
+            if not args.new_status and not args.note:
+                raise ValueError("Provide --set <status> and/or --note <text>.")
+            updated = service.store.update_task(
+                args.task_id, status=args.new_status, append_note=args.note, require_check=args.require_check
+            )
+            if args.json:
+                _print_json(updated.to_dict())
+            else:
+                _print_text(f"Updated {updated.task_id}: status={updated.status}")
+            return 0
+
+        if args.command == "check":
+            cmd = list(args.cmd)
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            turn = service.run_check(
+                args.task_id, cmd, timeout_sec=args.timeout, stream_stderr=args.stream,
+                lock_wait_sec=args.lock_wait, idle_timeout_sec=args.idle_timeout, tool_idle_timeout_sec=args.tool_idle_timeout,
+            )
+            if args.compact:
+                task = service.store.get_task(turn.task_id)
+                assert task is not None
+                _print_json(_compact_turn(task, turn), compact=True)
+            elif args.json:
+                _print_json(turn.to_dict())
+            else:
+                _print_text(f"Check #{turn.turn_number:02d} [{turn.status}] exit={turn.exit_code} ({turn.duration_sec}s)")
+                _print_text(f"Command: {' '.join(turn.command)}")
+                _print_text(f"Logs:    {turn.stdout_log}")
+                print("\n--- Output Tail ---")
+                _print_text(turn.summary)
+            return 0 if turn.status == "ok" else 1
+
+        if args.command == "worktree-cleanup":
+            updated = service.cleanup_worktree(args.task_id, force=args.force)
+            if args.json:
+                _print_json(updated.to_dict())
+            else:
+                _print_text(f"Cleaned up worktree for {updated.task_id} (status={updated.status})")
+            return 0
+
+        if args.command == "install-skill":
+            res = _install_skill(args.target)
+            if args.json:
+                _print_json(res)
+            else:
+                for p in res["installed"]:
+                    _print_text(f"Installed skill: {p}")
+            return 0
+
+        parser.error(f"Unknown command: {args.command}")
+        return 2
+
+    except Exception as exc:
+        message = str(exc)
+        if metadata and isinstance(exc, sqlite3.OperationalError) and ("locked" in message or "busy" in message):
+            message += ". Another process holds the BatonRun database lock. Retry after its transaction finishes."
+        if getattr(args, "json", False):
+            _print_json({"error": message, "error_type": type(exc).__name__})
+        else:
+            _print_text(f"Error: {message}", file=sys.stderr)
+        return 1
+    finally:
+        if getattr(args, "timings", False):
+            store = service.store
+            milliseconds = dict(total=round((time.monotonic() - started) * 1000, 2),
+                                database=round((store.state_seconds - store.recovery_seconds) * 1000, 2),
+                                recovery=round(store.recovery_seconds * 1000, 2))
+            _print_text(json.dumps({"timings_ms": milliseconds}), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

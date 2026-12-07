@@ -1,0 +1,741 @@
+"""Public CLI regressions for run control, final responses and metadata contention."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from batonrun.adapters import get_adapter
+from batonrun.control import TurnControl, extend_turn
+from batonrun.models import ModelSettings, RunRequest, SessionInfo, SessionMessage, SessionTranscript
+from batonrun.runner import _terminate_process_group, run_process
+from batonrun.service import BatonrunService
+from batonrun.state import StateStore
+
+
+CLI = Path(__file__).resolve().parents[1] / "bin" / "batonrun"
+WORKER = '''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+prompt = sys.stdin.read()
+def emit(kind, **fields):
+    print(json.dumps(dict(type=kind, **fields)), flush=True)
+def tool(kind, id):
+    emit("item." + kind, item=dict(id=id, type="command_execution", command=id))
+def retries(count):
+    for n in range(1, count+1):
+        message = f"Reconnecting... {n}/5 (stream disconnected before completion: tls handshake eof)"
+        emit("error", message=message)
+        print(message, file=sys.stderr, flush=True)
+sid = sys.argv[-2] if "resume" in sys.argv else "child-" + str(os.getpid())
+if prompt in ("rollout-model", "other-native-turn"):
+    from datetime import datetime, timezone
+    sid = "a0000000-7111-4111-8111-111111111111" if prompt == "rollout-model" else "b0000000-7111-4111-8111-111111111111"
+    root = Path(os.environ["CODEX_HOME"]) / "sessions"
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).isoformat()
+    rows = [("event_msg", dict(type="task_started", turn_id="this-turn")),
+            ("turn_context", dict(turn_id="this-turn", cwd=os.getcwd(), model="from-rollout", effort="max")),
+            ("response_item", dict(type="message", role="user", content=prompt))]
+    records = [dict(payload={}), dict(type="event_msg", payload=dict(type="task_started"), timestamp="invalid")]
+    records.extend(dict(timestamp=stamp, ordinal=n, type=k, payload=p) for n, (k, p) in enumerate(rows))
+    (root / f"rollout-fixture-{sid}.jsonl").write_text("".join(json.dumps(row) + "\\n" for row in records))
+if prompt == "silent-exit": sys.exit(0)
+emit("thread.started", thread_id=sid)
+metadata = dict(model="reported-native", reasoning_effort="max") if prompt.startswith("live") else {}
+if prompt == "other-native-turn": metadata["turn_id"] = "different-turn"
+emit("turn.started", **metadata)
+if prompt == "truncated":
+    emit("item.completed", item=dict(type="agent_message", phase="commentary", text="Still working"))
+    sys.exit(0)
+if prompt in ("recovered","permanent","no-terminal","exit-bad","retry-no-reply"):
+    retries(2)
+if prompt == "permanent": emit("turn.failed", error=dict(message="quota exhausted"))
+if prompt == "quota": emit("error", message="quota exhausted")
+if prompt == "no-terminal": sys.exit(0)
+if prompt == "file-only":
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_text("File final")
+    sys.exit(0)
+if prompt == "tool-quiet":
+    tool("started","first")
+    tool("started","second")
+    tool("completed","second")
+if prompt in ("think-quiet","tool-quiet","no-grace"): time.sleep(.53)
+if prompt.startswith("grace"):
+    tool("completed","test")
+    time.sleep(.75 if prompt=="grace-ok" else 3)
+if prompt.startswith("live"):
+    tool("started","long-test")
+    retries(2)
+    for n in range(160):
+        emit("diagnostic", data="x"*9000)
+    tool("started", "short-test")
+    tool("completed","short-test")
+    Path("ready").touch()
+    for _ in range(400):
+        if Path("release").exists(): break
+        time.sleep(.015)
+    tool("completed","long-test")
+if prompt.startswith("You are continuing"):
+    Path("received").write_text(prompt)
+text = "Verified worker reply." if prompt != "long" else "Final report " + "x"*3000
+if prompt != "retry-no-reply":
+    emit("item.completed", item=dict(type="agent_message", text=text, phase="final_answer"))
+emit("turn.completed", usage=dict(output_tokens=9))
+if prompt == "exit-bad": sys.exit(3)
+'''
+
+
+class RunControls(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "work"
+        self.repo.mkdir()
+        worker = self.root / "worker"
+        worker.write_text(WORKER)
+        worker.chmod(0o700)
+        self.home = self.root / "state"
+        self.env = dict(os.environ, BATONRUN_HOME=str(self.home), BATONRUN_CODEX_BIN=str(worker),
+                        CODEX_HOME=str(self.root / "codex"), PYTHONIOENCODING="utf-8:strict")
+
+    def cli(self, *args, expected=0):
+        proc = subprocess.run([CLI, *map(str, args)], capture_output=True, text=True, env=self.env, timeout=12)
+        self.assertEqual(proc.returncode, expected, (proc.stdout, proc.stderr))
+        return proc
+
+    def start(self, prompt, *args, expected=0):
+        return json.loads(self.cli("start", "-a", "codex", "-C", self.repo, "-m", prompt, "--json",
+                                   *args, expected=expected).stdout)
+
+    def test_worker_files_are_owner_only_with_an_open_umask(self):
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        subprocess.run(["git", "-C", self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "--allow-empty", "-qm", "base"], check=True)
+        proc = subprocess.run([CLI, "start", "-a", "codex", "-C", self.repo, "--worktree", "-m", "file-only", "--json"],
+                              env=self.env, umask=0, capture_output=True, text=True, timeout=12)
+        self.assertEqual(proc.returncode, 0, (proc.stderr, proc.stdout))
+        report = json.loads(proc.stdout)
+        logdir = Path(report["turn"]["stdout_log"]).parent
+        self.assertEqual((logdir / "turn-01.last.md").read_text(), "File final")
+        for directory in (self.home, self.home / "logs", self.home / "locks", self.home / "worktrees",
+                          Path(report["task"]["workdir"]), logdir):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700, directory)
+        for path in [self.home / "state.db", *logdir.iterdir(), *(self.home / "locks").iterdir()]:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+
+    def test_discovery_creates_private_cache_before_any_task(self):
+        sessions = Path(self.env["CODEX_HOME"]) / "sessions"
+        sessions.mkdir(parents=True)
+        sid = "00000000-0000-4000-8000-000000000002"
+        data = dict(type="session_meta", payload=dict(id=sid, cwd=str(self.repo)))
+        (sessions / f"rollout-example-{sid}.jsonl").write_text(json.dumps(data) + "\n")
+        proc = subprocess.run([CLI, "sessions", "--agent", "codex", "--json"], env=self.env, umask=0,
+                              capture_output=True, text=True, timeout=12)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)[0]["session_id"], sid)
+        self.assertFalse((self.home / "state.db").exists())
+        self.assertEqual(self.home.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.home / "cache").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.home / "cache/codex-sessions-v1.sqlite3").stat().st_mode & 0o777, 0o600)
+
+    def test_permissions_check_reports_legacy_modes_without_changing_user_paths(self):
+        for name in ("CODEX", "CLAUDE", "OPENCODE", "AGY"):
+            self.env[f"BATONRUN_{name}_BIN"] = str(self.root / "uninstalled")
+        def check(expected=0):
+            return json.loads(self.cli("doctor", "--permissions", "--json", expected=expected).stdout)["permissions"]
+        self.assertEqual(check()["status"], "not_created")
+        self.assertFalse(self.home.exists())
+        self.home.mkdir()
+        self.home.chmod(0o755)
+        logdir = self.home / "logs/t_12345678"
+        logdir.mkdir(parents=True)
+        for directory in (logdir.parent, logdir):
+            directory.chmod(0o700)
+        old_log = logdir / "turn-01.stdout.log"
+        old_log.touch()
+        old_log.chmod(0o644)
+        checkout = self.home / "worktrees/t_12345678"
+        checkout.mkdir(parents=True)
+        for directory in (checkout.parent, checkout):
+            directory.chmod(0o700)
+        user_file = checkout / "source.py"
+        user_file.touch()
+        user_file.chmod(0o644)
+        report = check(expected=1)
+        self.assertEqual({e["path"] for e in report["examples"]}, {".", "logs/t_12345678/turn-01.stdout.log"})
+        self.assertEqual(old_log.stat().st_mode & 0o777, 0o644)
+        self.home.chmod(0o700)
+        old_log.chmod(0o600)
+        self.assertEqual(check()["status"], "ok")
+        self.assertEqual(user_file.stat().st_mode & 0o777, 0o644)
+
+    def test_native_terminal_retries_and_nonzero_exit(self):
+        for prompt, status in (("recovered","ok"), ("permanent","error"), ("quota","error"),
+                               ("no-terminal","error"), ("exit-bad","error"), ("retry-no-reply","error"),
+                               ("truncated","error"), ("file-only","ok")):
+            with self.subTest(prompt=prompt):
+                run = self.start(prompt, expected=int(status != "ok"))
+                turn = run["turn"]
+                self.assertEqual(turn["status"], status)
+                self.assertTrue(run["task"]["active_session_id"])
+                if prompt == "recovered":
+                    self.assertFalse(turn["errors"])
+                    self.assertEqual(len([s for s in turn["warnings"] if "Reconnecting" in s]), 2)
+                    progress = json.loads(self.cli("progress", turn["task_id"], "--json").stdout)
+                    self.assertEqual(progress["reconnect_count"], 2)
+                elif status != "ok":
+                    self.assertTrue(turn["errors"])
+                    if prompt == "truncated":
+                        self.assertFalse(Path(turn["stdout_log"]).with_name("turn-01.last.md").exists())
+        tid = run["task"]["task_id"]
+        response = self.cli("resume", tid, "-m", "silent-exit", "--json", expected=1)
+        self.assertEqual(json.loads(response.stdout)["turn"]["status"], "error")
+
+    def test_phase_idle_and_total_grace(self):
+        for prompt, options, status, reason, grace in (
+            ("think-quiet", ["--idle-timeout", ".2", "--reasoning-idle-timeout", "0"], "ok", None, False),
+            ("think-quiet", ["--tool-idle-timeout", ".2", "--reasoning-idle-timeout", ".32"], "timeout", "reasoning_idle", False),
+            ("tool-quiet", ["--tool-idle-timeout", ".28", "--reasoning-idle-timeout", "1.5"], "timeout", "tool_idle", False),
+            ("tool-quiet", ["--tool-idle-timeout", "1.4", "--reasoning-idle-timeout", ".28"], "ok", None, False),
+            ("think-quiet", ["--idle-timeout", ".23"], "timeout", "idle", False),
+            ("grace-ok", ["--timeout", ".62", "--grace-on-active", "1.4"], "ok", None, True),
+            ("grace-stop", ["--timeout", ".6", "--grace-on-active", ".45"], "timeout", "total", True),
+            ("grace-stop", ["--idle-timeout", ".25", "--timeout", "1", "--grace-on-active", "3"], "timeout", "idle", False),
+            ("no-grace", ["--timeout", ".35", "--grace-on-active", "3"], "timeout", "total", False),
+        ):
+            with self.subTest(prompt=prompt, options=options):
+                turn = self.start(prompt, *options, expected=int(status!="ok"))["turn"]
+                self.assertEqual((turn["status"], turn["timeout_reason"]), (status, reason))
+                progress = json.loads(self.cli("progress", turn["task_id"], "--json").stdout)
+                self.assertEqual(progress["grace_applied"], grace)
+                self.assertIsNone(progress["remaining_sec"])
+                self.assertIsNone(progress["current_tool_elapsed_sec"])
+                self.assertEqual(any("grace" in w for w in turn["warnings"]), grace)
+
+    def test_idle_termination_closes_extension_before_sending_signal(self):
+        service = BatonrunService(StateStore(self.home))
+        observed = []
+
+        def terminate(proc):
+            try:
+                task = service.store.list_tasks()[0]
+                with self.assertRaisesRegex(ValueError, "not executing"):
+                    service.extend(task.task_id, 5, 1)
+                observed.append(True)
+            finally:
+                _terminate_process_group(proc)
+
+        with patch.dict(os.environ, self.env), patch("batonrun.runner._terminate_process_group", terminate):
+            result = service.start_task(agent="codex", project_dir=str(self.repo), prompt="think-quiet",
+                                        timeout_sec=4, reasoning_idle_timeout_sec=.25)
+        self.assertEqual(observed, [True])
+        self.assertEqual(result.turn.timeout_reason, "reasoning_idle")
+
+    def test_standalone_parser_matches_run_classification(self):
+        adapter = get_adapter("codex")
+        retry = "Reconnecting... 2/5 (transport disconnected)"
+        events = [dict(type="turn.started"), dict(type="error", message=retry),
+                  dict(type="item.completed", item=dict(type="agent_message", text="answer")),
+                  dict(type="turn.completed")]
+        stream = "\n".join(map(json.dumps, events))
+        outcome = adapter.parse_output(stream, retry)
+        self.assertEqual((outcome.errors, outcome.warnings), ([], [retry]))
+        self.assertIn(retry, adapter.parse_output(stream, retry, exit_code=3).errors)
+        self.assertTrue(adapter.parse_output(json.dumps(events[0]), "").errors)
+
+    def test_pipe_drain_and_missing_owner_cannot_acknowledge_extension(self):
+        task_id = self.start("ok")["task"]["task_id"]
+        service = BatonrunService(StateStore(self.home))
+        task = service.store.get_task(task_id)
+        pending = service._new_turn(task, "check", "check", "drain", task.active_session_id)
+        delayed = "import time; time.sleep(.28); print('draining')"
+        worker = f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {delayed!r}])"
+        observed = []
+        with service.store.running_turn(pending) as turn:
+            _, info = service.store.current_turn(task_id)
+            with TurnControl(turn, time.monotonic() + 5) as control:
+                with self.assertRaisesRegex(ValueError, "already stopped"):
+                    extend_turn(info, 1, self.root / "vanished.owner")
+
+                def observe(line):
+                    with self.assertRaisesRegex(ValueError, "not executing"):
+                        service.extend(task_id, 2, turn.turn_number)
+                    observed.append(line)
+
+                result = run_process([sys.executable, "-c", worker], cwd=self.repo,
+                                     control=control, on_stdout_line=observe)
+            turn.status, turn.exit_code = "ok", result.exit_code
+        self.assertEqual(observed, ["draining"])
+
+    def test_live_progress_and_two_concurrent_extensions_survive_original_deadline(self):
+        id_file = self.root / "job.id"
+        proc = subprocess.Popen([CLI, "start", "-a", "codex", "-C", self.repo, "-m", "live", "--timeout", "1.8",
+                                 "--model", "requested", "--effort", "high", "--task-id-file", id_file,
+                                 "--json", "--compact"], env=self.env, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        try:
+            until = time.monotonic() + 5
+            while not (self.repo / "ready").exists() and time.monotonic() < until:
+                time.sleep(.02)
+            self.assertTrue((self.repo / "ready").exists())
+            tid = id_file.read_text().strip()
+            self.assertIsNone(proc.poll())
+            while time.monotonic() < until:
+                p = json.loads(self.cli("progress", tid, "--json").stdout)
+                if p["tools_completed"]: break
+            self.assertEqual(p["phase"], "tool")
+            self.assertTrue(p["near_timeout"])
+            self.assertGreaterEqual(p["idle_elapsed_sec"], 0)
+            self.assertIsNone(p["idle_remaining_sec"])
+            self.assertEqual((p["requested_model"], p["requested_effort"]), ("requested","high"))
+            self.assertEqual((p["effective_model"], p["effective_effort"]), ("reported-native","max"))
+            self.assertEqual(p["effective_model_source"], "codex.turn.started")
+            self.assertEqual((p["current_tool"], p["reconnect_count"], p["tools_completed"]), ("long-test", 2, 1))
+            self.assertFalse(p["truncated"])
+            self.assertGreater(p["current_tool_elapsed_sec"], 0)
+            self.assertGreater(Path(p["stdout_log"]).stat().st_size, 1 << 20)
+            self.cli("extend", tid, "--turn", 2, "--add", 10, expected=1)
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(lambda _: json.loads(self.cli("extend", tid, "--turn", 1, "--add", 2, "--json").stdout), range(2)))
+            self.assertEqual(sorted(r["extended_sec"] for r in results), [2, 4])
+            time.sleep(1.82)
+            p = json.loads(self.cli("progress", tid, "--json").stdout)
+            self.assertEqual(p["status"], "running")
+            self.assertGreater(p["remaining_sec"], 1)
+            (self.repo / "release").touch()
+            out, err = proc.communicate(timeout=6)
+            self.assertEqual(proc.returncode, 0, (out, err))
+            self.assertEqual(json.loads(out)["effective_effort_source"], "codex.turn.started")
+            self.assertTrue(Path(json.loads(out)["last_md"]).is_file())
+            self.cli("extend", tid, "--add", 1, expected=1)
+            fallback = Path(p["stdout_log"]).with_name("turn-01.progress.json")
+            fallback.write_text("invalid")
+            p = json.loads(self.cli("progress", tid, "--json").stdout)
+            self.assertTrue(p["truncated"])
+            self.assertIsNone(p["current_tool_elapsed_sec"])
+        finally:
+            (self.repo / "release").touch()
+            proc.communicate(timeout=8)
+
+    def test_check_control_and_acceptance(self):
+        tid = self.start("ok")["task"]["task_id"]
+        self.cli("status", tid, "done", "--require-check", expected=1)
+        check = self.cli("check", tid, "--tool-idle-timeout", ".2", "--json", "--", sys.executable,
+                         "-c", "import time; time.sleep(2)", expected=1)
+        self.assertEqual(json.loads(check.stdout)["timeout_reason"], "tool_idle")
+        self.cli("status", tid, "--set", "done", "--require-check", expected=1)
+        self.cli("check", tid, "--", sys.executable, "-c", "print('pass')")
+        self.cli("status", tid, "done", "--require-check")
+        self.cli("status", tid, "active", "--set", "done", expected=2)
+        self.cli("resume", tid, "-m", "again")
+        self.cli("status", tid, "--set", "done", "--require-check", expected=1)
+
+    def test_check_extension_unlimited_and_stale_turn(self):
+        tid = self.start("ok")["task"]["task_id"]
+        release = self.repo / "release"
+        script = ("import time\nfrom pathlib import Path\nPath('ready').touch()\n"
+                  "while not Path('release').exists(): time.sleep(.025)")
+
+        @contextmanager
+        def checking(timeout):
+            release.unlink(missing_ok=True)
+            ready = self.repo / "ready"
+            ready.unlink(missing_ok=True)
+            with subprocess.Popen([CLI, "check", tid, "--timeout", timeout, "--json", "--", sys.executable, "-c", script],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    until = time.monotonic() + 4
+                    while not ready.exists() and time.monotonic() < until:
+                        time.sleep(.02)
+                    self.assertTrue(ready.exists())
+                    yield
+                finally:
+                    release.touch()
+                    out, err = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, (out, err))
+
+        with checking("0"):
+            refused = self.cli("extend", tid, "--turn", 2, "--add", 1, "--json", expected=1)
+            self.assertIn("unlimited", refused.stdout)
+            self.cli("extend", tid, "--turn", 2, "--tool-idle-timeout", "6")
+            p = json.loads(self.cli("progress", tid, "--json").stdout)
+            self.assertEqual((p["phase"], p["idle_timeout_sec"]), ("tool", 6))
+            self.assertGreater(p["idle_remaining_sec"], 0)
+            self.assertFalse(p["near_timeout"])
+            self.cli("extend", tid, "--turn", 2, "--reasoning-idle-timeout", "6", expected=1)
+        with checking("3"):
+            self.cli("extend", tid, "--turn", 2, "--add", 1, expected=1)
+            extension = json.loads(self.cli("extend", tid, "--turn", 3, "--add", 15, "--json").stdout)
+            original_remaining = extension["remaining_sec"] - extension["added_sec"]
+            time.sleep(max(0, original_remaining) + 0.1)
+            progress = json.loads(self.cli("progress", tid, "--json").stdout)
+            self.assertEqual(progress["status"], "running")
+            self.assertGreater(progress["remaining_sec"], 0)
+
+    def test_early_grace_and_progress_fallback(self):
+        with subprocess.Popen([CLI, "start", "-a", "codex", "-C", self.repo, "-m", "live", "--timeout", "8",
+                               "--grace-on-active", "12", "--json"], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                until = time.monotonic() + 4
+                ready = self.repo / "ready"
+                while not ready.exists() and time.monotonic() < until:
+                    time.sleep(.02)
+                self.assertTrue(ready.exists())
+                tid = StateStore(self.home).list_tasks()[0].task_id
+                progress = json.loads(self.cli("progress", tid, "--json").stdout)
+                self.assertTrue(progress["grace_applied"])
+                self.assertGreater(progress["remaining_sec"], 12)
+                self.cli("extend", tid, "--turn", 1, "--add", 1)
+            finally:
+                (self.repo / "release").touch()
+                out, err = proc.communicate(timeout=6)
+            self.assertEqual(proc.returncode, 0, (out, err))
+        turn = json.loads(out)["turn"]
+        self.assertEqual(len([s for s in turn["warnings"] if "grace" in s]), 1)
+        sidecar = Path(turn["stdout_log"]).with_name("turn-01.progress.json")
+        # A partial but syntactically valid sidecar must not hide native log evidence.
+        sidecar.write_text(json.dumps(dict(task_id=tid, turn=1, events_seen=9999)))
+        self.assertTrue(json.loads(self.cli("progress", tid, "--json").stdout)["truncated"])
+
+    def test_last_reply_exact_turn_and_no_prompts(self):
+        run = self.start("long")
+        tid = run["task"]["task_id"]
+        self.cli("check", tid, "--", sys.executable, "-c", "print(44)")
+        report = json.loads(self.cli("inspect", tid, "--last-md", "--json").stdout)
+        self.assertEqual(report["turn_number"], 1)
+        self.assertGreater(len(report["report"]), 3000)
+        self.assertNotIn("prompt", report)
+        self.assertEqual(self.cli("show", tid, "--last").stdout, report["report"])
+        def compact(number):
+            return json.loads(self.cli("show", tid, "--turn", number, "--compact", "--json").stdout)
+        self.assertEqual(compact(1)["last_md"], report["last_md"])
+        self.assertIsNone(compact(2)["last_md"])
+        self.assertIsNone(json.loads(self.cli("show", tid, "--last", "--turn", 2, "--json", expected=1).stdout)["report"])
+        Path(report["last_md"]).unlink()
+        self.assertIsNone(compact(1)["last_md"])
+        self.assertEqual(self.cli("inspect", tid, "--last").stdout.strip(), run["turn"]["summary"])
+        self.cli("resume", tid, "-m", "truncated", expected=1)
+        self.assertIsNone(json.loads(self.cli("show", tid, "--last", "--json", expected=1).stdout)["report"])
+        self.cli("show", tid, "--last", "--compact", "--json", expected=2)
+
+    def test_metadata_current_schema_skips_schema_lock_and_wal_readers_continue(self):
+        tid = self.start("ok")["task"]["task_id"]
+        with ((self.home / "locks" / "schema.lock").open("rb") as lock,
+              closing(sqlite3.connect(self.home / "state.db")) as db, db):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            db.execute("BEGIN IMMEDIATE")
+            self.cli("progress", tid, "--json")
+            self.cli("tasks", "--limit", 1, "--json")
+            busy = self.cli("status", tid, "--set", "done", "--json", expected=1)
+            self.assertIn("Retry", json.loads(busy.stdout)["error"])
+            db.rollback()
+            self.cli("status", tid, "--set", "done")
+
+    def test_live_model_update_retries_without_blocking_the_worker_on_a_database_writer(self):
+        tid = self.start("ok")["task"]["task_id"]
+        store = StateStore(self.home, busy_timeout=2)
+        turn = store.get_turn(tid)
+        settings = ModelSettings(effective_model="reported", effective_model_source="test.event")
+        with closing(sqlite3.connect(store.db_path)) as writer, writer:
+            writer.execute("UPDATE turns SET status='running' WHERE id=?", (turn.id,))
+            writer.commit()
+            writer.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            store.record_model_settings(turn, settings)
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertIsNone(turn.model_settings.effective_model)
+            writer.rollback()
+            store.record_model_settings(turn, settings)
+            raw, = writer.execute("SELECT model_json FROM turns WHERE id=?", (turn.id,)).fetchone()
+        self.assertEqual(turn.model_settings, settings)
+        self.assertEqual(json.loads(raw)["effective_model_source"], "test.event")
+
+    def test_idle_extension_wins_at_expiry_and_does_not_restart_the_clock(self):
+        service = BatonrunService(StateStore(self.home))
+        claim = TurnControl.expire_idle
+        observations = []
+
+        def intervene(control, now, last_activity):
+            tid = control.turn.task_id
+            before = service.progress(tid)
+            service.extend(tid, number=1, reasoning_idle=2)
+            after = service.progress(tid)
+            observations.append((before, after))
+            return claim(control, now, last_activity)
+
+        with patch.dict(os.environ, self.env), patch.object(TurnControl, "expire_idle", intervene):
+            run = service.start_task(agent="codex", project_dir=str(self.repo), prompt="think-quiet",
+                                     timeout_sec=4, reasoning_idle_timeout_sec=.2)
+        self.assertEqual(run.turn.status, "ok")
+        before, after = observations[0]
+        self.assertEqual((before["phase"], after["idle_timeout_sec"]), ("reasoning", 2))
+        self.assertLess(after["idle_remaining_sec"], 2)
+        self.assertIsNone(service.progress(run.task.task_id)["idle_remaining_sec"])
+        self.cli("extend", run.task.task_id, "--reasoning-idle-timeout", 0, expected=1)
+
+    def test_multiple_summaries_keep_order_and_share_one_character_budget(self):
+        a, b = self.root / "design.md", self.root / "review.md"
+        a.write_text("甲" * 8000)
+        b.write_text("乙" * 8000)
+        base = ["fork", "-a", "codex", "-C", self.repo, "--from", "review-parent", "-m", "implement", "--json"]
+        seeds = ["--seed-summary", a, "--seed-summary", b]
+        id_file = self.root / "fork.id"
+        result = json.loads(self.cli(*base, *seeds, "--task-id-file", id_file).stdout)
+        self.assertEqual(id_file.read_text().strip(), result["task"]["task_id"])
+        received = (self.repo / "received").read_text()
+        self.assertIn("## design.md\n\n" + a.read_text() + "\n\n## review.md\n\n" + b.read_text(), received)
+        self.assertIn("16000", self.cli(*base, *seeds, "--seed-max-chars", 16000, expected=1).stdout)
+        b.write_text("  ")
+        self.assertIn("review.md", self.cli(*base, *seeds, expected=1).stdout)
+        a.write_text("a" * 32001)
+        self.cli(*base, "--seed-summary", a, expected=1)
+        self.cli(*base, "--seed-summary", a, "--seed-max-chars", 33000)
+
+    def test_scoped_latest_list_and_timing_channels(self):
+        first = self.start("first")["task"]["task_id"]
+        other = self.root / "other"
+        other.mkdir()
+        self.cli("start", "-a", "codex", "-C", other, "-m", "different project")
+        self.assertEqual(json.loads(self.cli("progress", "--latest", "-C", self.repo, "--json").stdout)["task_id"], first)
+        second = self.start("second")["task"]["task_id"]
+        self.assertIn("Multiple active", self.cli("inspect", "--latest", "-C", self.repo, expected=1).stderr)
+        self.cli("status", second, "done")
+        self.assertEqual(json.loads(self.cli("show", "--latest", "-C", self.repo, "-a", "codex", "--compact", "--json").stdout)["task_id"], first)
+        self.cli("progress", "--latest", "-C", self.repo, "-a", "agy", expected=1)
+        self.cli("extend", "--latest", "--add", 10, expected=2)
+        for cmd in (["list", "-C", self.repo], ["progress", first], ["status", first, "active"]):
+            out = self.cli(*cmd, "--timings", "--json")
+            self.assertTrue(json.loads(out.stdout))
+            timings = json.loads(out.stderr)["timings_ms"]
+            self.assertEqual(set(timings), {"total", "database", "recovery"})
+            self.assertGreaterEqual(timings["database"], 0)
+
+    def test_concurrent_id_writers_publish_exactly_one_task(self):
+        other = self.root / "other"
+        other.mkdir()
+        receipt = self.root / "shared.id"
+        def launch(project):
+            return subprocess.run([CLI, "start", "-a", "codex", "-C", project, "-m", "ok",
+                                   "--task-id-file", receipt, "--json"], env=self.env, capture_output=True,
+                                  text=True, timeout=8)
+        with ThreadPoolExecutor(2) as pool:
+            results = sorted(pool.map(launch, (self.repo, other)), key=lambda p:p.returncode)
+        self.assertEqual([p.returncode for p in results], [0, 1])
+        won, lost = (json.loads(p.stdout) for p in results)
+        self.assertEqual(receipt.read_text(), won["task"]["task_id"] + "\n")
+        self.assertIn("already exists", lost["turn"]["summary"])
+        self.assertFalse(lost["turn"]["command"])
+
+    def test_activity_preview_is_one_line_for_old_snapshots_and_log_fallback(self):
+        run = self.start("ok")
+        turn = run["turn"]
+        log = Path(turn["stdout_log"])
+        snapshot = log.with_name("turn-01.progress.json")
+        text = ("stdout of the script\n" * 30).strip()
+        data = json.loads(snapshot.read_text())
+        data["last_activity"] = text
+        snapshot.write_text(json.dumps(data))
+        for fallback in (False, True):
+            if fallback:
+                snapshot.unlink()
+                log.write_text(json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=text))))
+            p = json.loads(self.cli("progress", turn["task_id"], "--json").stdout)
+            self.assertTrue(p["last_activity"])
+            self.assertLessEqual(len(p["last_activity"]), 160)
+            self.assertEqual(len(p["last_activity"].splitlines()), 1)
+
+    def test_project_list_does_not_recover_other_projects(self):
+        first = self.start("one")["task"]["task_id"]
+        other = self.root / "other"
+        other.mkdir()
+        tid = json.loads(self.cli("start", "-a", "codex", "-C", other, "-m", "two", "--json").stdout)["task"]["task_id"]
+        with closing(sqlite3.connect(self.home / "state.db")) as db, db:
+            db.execute("UPDATE turns SET status='running' WHERE task_id=?", (tid,))
+        self.assertEqual(json.loads(self.cli("list", "-C", self.repo, "--json").stdout)[0]["task_id"], first)
+        with closing(sqlite3.connect(self.home / "state.db")) as db, db:
+            self.assertEqual(db.execute("SELECT status FROM turns WHERE task_id=?", (tid,)).fetchone()[0], "running")
+        self.cli("list", "-C", other)
+        with closing(sqlite3.connect(self.home / "state.db")) as db, db:
+            self.assertEqual(db.execute("SELECT status FROM turns WHERE task_id=?", (tid,)).fetchone()[0], "interrupted")
+
+    def test_rollout_metadata_matches_only_this_worker_turn(self):
+        first = self.start("rollout-model", "--model", "request", "--effort", "high")
+        tr, tid = first["turn"], first["task"]["task_id"]
+        self.assertEqual((tr["requested_model"], tr["requested_effort"]), ("request", "high"))
+        self.assertEqual((tr["effective_model"], tr["effective_effort"]), ("from-rollout", "max"))
+        self.assertEqual(tr["effective_effort_source"], "codex.rollout.turn_context")
+        # A matching prompt cannot override a different turn ID in the native stream.
+        self.assertIsNone(self.start("other-native-turn")["turn"]["effective_model"])
+        next_turn = json.loads(self.cli("resume", tid, "-m", "unreported", "--json").stdout)["turn"]
+        self.assertIsNone(next_turn["requested_effort"])
+        self.assertIsNone(next_turn["effective_model"])
+
+    def test_provider_reports_do_not_infer_effort_from_model_name(self):
+        cases = [
+            ("agy", dict(event="init", init=dict(model="gemini-4-neon-xhigh")), "gemini-4-neon-xhigh", None),
+            ("claude", dict(type="system", subtype="init", model="claude-reported", effort="high"), "claude-reported", "high"),
+            ("opencode", dict(type="message.updated", properties=dict(info=dict(
+                role="assistant", providerID="demo", modelID="local", variant="high"))), "demo/local", "high"),
+            ("opencode", dict(type="step_start", part=dict(model=dict(id="free", providerID="demo", variant="default"))),
+             "demo/free", "default"),
+        ]
+        for agent, event, model, effort in cases:
+            parser = get_adapter(agent).output_parser()
+            parser.feed(json.dumps(event))
+            settings = parser.parsed.model_settings
+            self.assertEqual((settings.effective_model, settings.effective_effort), (model, effort))
+            self.assertIsNone(settings.requested_model)
+
+    def test_opencode_uses_the_model_of_the_exact_assistant_message(self):
+        root = self.root / "oc"
+        root.mkdir()
+        with closing(sqlite3.connect(root / "opencode.db")) as db, db:
+            db.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, data TEXT)")
+            for session, message, role in (("current", "reply", "assistant"), ("other", "old", "assistant"),
+                                           ("current", "user", "user")):
+                body = json.dumps(dict(model=dict(id="demo", providerID="local", variant="high")))
+                db.execute("INSERT INTO session_message VALUES (?,?,?,?)", (message, session, role, body))
+        with patch.dict(os.environ, OPENCODE_DATA_DIR=str(root)):
+            for message in ("reply", "old", "user", "missing"):
+                parser = get_adapter("opencode").run_parser(self.repo, None)
+                parser.feed(json.dumps(dict(type="step_start", sessionID="current",
+                                           part=dict(sessionID="current", messageID=message))))
+                parser.refresh_model(final=True)
+                settings = parser.parsed.model_settings
+                if message == "reply":
+                    self.assertEqual((settings.effective_model, settings.effective_effort), ("local/demo", "high"))
+                    self.assertEqual(settings.effective_model_source, "opencode.session_message")
+                else:
+                    self.assertIsNone(settings.effective_model)
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35), "fixture uses SQLite DROP COLUMN")
+    def test_v3_turns_upgrade_without_inventing_historical_model(self):
+        tid = self.start("old", "--model", "unknown-legacy")["task"]["task_id"]
+        with closing(sqlite3.connect(self.home / "state.db")) as db, db:
+            db.execute("ALTER TABLE turns DROP COLUMN model_json")
+            db.execute("PRAGMA user_version=3")
+        turn = json.loads(self.cli("show", tid, "--turn", 1, "--json").stdout)["turns"][0]
+        self.assertIsNone(turn["effective_model"])
+        self.assertIsNone(turn["requested_model"])
+        self.assertEqual(turn["summary"], "Verified worker reply.")
+
+    def test_model_effort_on_three_actions(self):
+        for action in ("start", "resume", "fork"):
+            with self.subTest(action=action):
+                req = RunRequest(action=action, workdir=str(self.repo), prompt="go", session_id="s",
+                                 model="demo", effort="high")
+                with patch.dict(os.environ, self.env):
+                    cmd = get_adapter("codex").build_command(req).argv
+                self.assertEqual(cmd[cmd.index("-c")+1], 'model_reasoning_effort="high"')
+                for provider in ("agy","claude","opencode"):
+                    adapter = get_adapter(provider)
+                    with patch.object(adapter, "require_binary", return_value=provider):
+                        if provider=="agy" and action=="fork": continue
+                        cmd = adapter.build_command(req).argv
+                    if provider == "opencode":
+                        self.assertEqual(cmd[cmd.index("--model")+1], "demo#high")
+                    else:
+                        self.assertIn("high", cmd)
+        adapter = get_adapter("opencode")
+        with patch.object(adapter, "require_binary", return_value="opencode"):
+            for model in (None, "provider/model#low"):
+                req = RunRequest(action="start", workdir=".", prompt="go", model=model, effort="high")
+                with self.assertRaisesRegex(ValueError, "requires|conflicts"):
+                    adapter.build_command(req)
+            req.model = "provider/model#high"
+            self.assertIn("provider/model#high", adapter.build_command(req).argv)
+
+    def test_native_fork_warning_counts_actual_user_turns_and_caps_file_reads(self):
+        sid = "a0000000-1111-4111-8111-111111111111"
+        source = self.root / "codex" / "sessions" / f"rollout-test-{sid}.jsonl"
+        source.parent.mkdir(parents=True)
+        for count, padding, warn in ((3, 0, False), (4, 0, True), (1, 260_000 + 4096, True)):
+            with self.subTest(count=count, padding=padding):
+                with source.open("w") as log:
+                    for boilerplate in ("<environment_context>", "# AGENTS.md instructions", "<permissions instructions>"):
+                        for content in (boilerplate, [dict(type="input_text", text=boilerplate)]):
+                            print(json.dumps(dict(type="response_item", payload=dict(type="message", role="user",
+                                                                                    content=content))), file=log)
+                        print(json.dumps(dict(type="event_msg", payload=dict(type="user_message", message=boilerplate))), file=log)
+                    for n in range(count):
+                        for row in (dict(type="event_msg", payload=dict(type="user_message", message=str(n))),
+                                    dict(type="response_item", payload=dict(type="message", role="user", content=str(n)))):
+                            print(json.dumps(row), file=log)
+                    if padding: print("x"*padding, file=log)
+                fork = self.cli("fork", "-a", "codex", "-C", self.repo, "--from", sid, "-m", "ok", "--json")
+                turn = json.loads(fork.stdout)["turn"]
+                self.assertEqual(turn["fork_mode"], "native")
+                self.assertEqual("--auto-seed" in fork.stderr, warn)
+                self.assertEqual(any("--auto-seed" in w for w in turn["warnings"]), warn)
+                self.assertNotEqual(turn["session_id_after"], sid)
+
+    def test_tracked_auto_seed_new_child_target_branch_budget_and_failure(self):
+        git = ["git", "-C", str(self.repo), "-c", "user.name=Test", "-c", "user.email=test@localhost"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "--allow-empty", "-qm", "base for worker"], check=True)
+        base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run([*git, "branch", "review-base", base], check=True)
+        subprocess.run([*git, "commit", "--allow-empty", "-qm", "different main head"], check=True)
+        parent = self.start("private original prompt")
+        sid, tid = parent["task"]["active_session_id"], parent["task"]["task_id"]
+        # Verification turns have independent logs and don't contribute to worker turn count.
+        for _ in range(3): self.cli("check", tid, "--", "true")
+        args = ["fork", "-a", "codex", "-C", self.repo, "--from", sid, "-m", "new", "--json"]
+        self.assertNotIn("--auto-seed", self.cli(*args).stderr)
+        for n in range(3): self.cli("resume", tid, "-m", f"private {n}")
+        self.assertIn("--auto-seed", self.cli(*args).stderr)
+        fork = json.loads(self.cli(*args, "--auto-seed", "--worktree", "review-base").stdout)
+        self.assertEqual(fork["turn"]["fork_mode"], "context_seeded")
+        self.assertEqual(fork["task"]["source_session_id"], sid)
+        self.assertNotEqual(fork["task"]["active_session_id"], sid)
+        received = (Path(fork["task"]["workdir"]) / "received").read_text()
+        for value in (base, "base for worker", "Verified worker reply.", sid): self.assertIn(value, received)
+        for value in ("private", "different main head"): self.assertNotIn(value, received)
+        self.cli(*args, "--auto-seed", "--seed-max-chars", 15)
+        digest = (self.repo / "received").read_text().split("<PRIOR_SESSION_DIGEST>\n")[1].split("</PRIOR_SESSION_DIGEST>")[0]
+        self.assertLessEqual(len(digest), 15)
+        handoff = self.root / "handoff.md"
+        handoff.write_text("reviewed")
+        for extra in (["--strict-native-fork"], ["--seed-summary", handoff], ["--seed-max-chars", "0"]):
+            self.cli(*args, "--auto-seed", *extra, expected=1)
+        self.cli("resume", tid, "-m", "truncated", expected=1)
+        refused = self.cli(*args, "--auto-seed", expected=1)
+        self.assertIn("--seed-summary", refused.stdout)
+
+    def test_auto_seed_external_and_unverified_agy(self):
+        sid = "c0000000-1111-4111-8111-111111111111"
+        args = ["fork", "-a", "codex", "-C", self.repo, "--from", sid, "-m", "new", "--auto-seed", "--json"]
+        self.cli(*args, expected=1)
+        source = self.root / "codex" / "sessions" / f"rollout-{sid}.jsonl"
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps(dict(type="session_meta", payload=dict(id=sid))) + "\n" +
+                          json.dumps(dict(type="event_msg", payload=dict(type="task_complete", last_agent_message="external final"))) + "\n")
+        self.cli(*args)
+        self.assertIn("external final", (self.repo / "received").read_text())
+        with source.open("a") as log:
+            print(json.dumps(dict(type="event_msg", payload=dict(type="user_message", message="pending"))), file=log)
+        self.cli(*args, expected=1)
+        adapter = get_adapter("agy")
+        transcript = SessionTranscript(SessionInfo("agy", sid, extra={"history_source":"unverified_branch"}),
+                                       [SessionMessage("assistant", "retracted text")])
+        with patch.object(type(adapter), "read_session", return_value=transcript):
+            with self.assertRaisesRegex(ValueError, "--seed-summary"):
+                BatonrunService(StateStore(self.home)).fork_task(agent="agy", project_dir=str(self.repo),
+                    source_session_id=sid, prompt="new", auto_seed=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

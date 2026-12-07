@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "batonrun"
+version = "0.1.0"
+description = "Lightweight multi-agent CLI handoff, session fork/resume, and evidence bridge for Codex, Antigravity (agy), Claude Code, and OpenCode."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+classifiers = ["Operating System :: POSIX", "Programming Language :: Python :: 3"]
+
+[project.urls]
+Repository = "https://github.com/taifuer/batonrun"
+Issues = "https://github.com/taifuer/batonrun/issues"
+
+[project.scripts]
+batonrun = "batonrun.cli:main"
+
+[tool.setuptools]
+packages = ["batonrun", "batonrun.adapters", "batonrun.skills"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"batonrun.skills" = "skills"
+
+[tool.setuptools.package-data]
+"batonrun.skills" = ["batonrun-leader/SKILL.md"]
