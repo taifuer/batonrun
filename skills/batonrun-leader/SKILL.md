@@ -10,7 +10,7 @@ description: >-
 # Multi-Agent Leader Workflow (`batonrun`)
 
 You are acting as the **Leader** (planning, scope control, diff inspection, independent verification).
-Another local CLI agent acts as the **Worker** (implementation) via the `batonrun` CLI bridge.
+One or more local CLI agents act as **Workers** (implementation, execution or review) via the `batonrun` CLI bridge.
 If you are using a BatonRun checkout and the command is missing from PATH, use the absolute path to its `bin/batonrun` script.
 
 ## Core Discipline
@@ -25,6 +25,7 @@ If you are using a BatonRun checkout and the command is missing from PATH, use t
    - Never run unbounded autonomous rework loops without reporting objective findings to the user.
 
 3. **Dispatch cleanly via `batonrun`**:
+   - For multiple workers, assign each a concrete deliverable with its own tracked task. Record each worker's task ID. Use separate worktrees for parallel edits and verify the combined changes in the worktree that contains them.
    - **Reply in the user's original conversation** when requested. Use `batonrun resume <SESSION_ID> --agent <WORKER> --project <PROJECT_DIR> --prompt-file review.md --json` on first use. Both the prompt and the worker's reply become part of that conversation, including in `--permission read-only` mode. Let one client at a time send turns to a shared conversation.
    - **Fork once for independent work** when the user wants a separate worker conversation:
      ```bash
@@ -56,6 +57,7 @@ If you are using a BatonRun checkout and the command is missing from PATH, use t
    - If checks fail or code review reveals gaps, send concrete reproduction logs, exact file/line findings, and expected behavior back via `batonrun resume <TASK_ID>`.
 
 5. **Close cleanly**:
+   - When the evidence reveals a trade-off or workers disagree, collect their assessments and present the options, evidence and your recommendation. Let the user decide the trade-off before closing the affected work.
    - When verified, summarize changed files, verification command results, and the `task_id` / `active_session_id` for the user.
    - After an independent check, use `batonrun status <TASK_ID> --set done --require-check --note "Verified ..."`. This requires the latest turn to be a passing check. For manual acceptance, record the evidence with `--set done --note`.
 

@@ -1,1 +1,2 @@
 include bin/batonrun
+include docs/cli-guide.md

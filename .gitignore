@@ -12,6 +12,7 @@ venv/
 .ruff_cache/
 .coverage
 .batonrun/
+/site/
 .env
 .env.*
 !.env.example

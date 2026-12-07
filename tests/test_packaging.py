@@ -25,7 +25,7 @@ class TestPackaging(unittest.TestCase):
             source.mkdir()
             for name in ("pyproject.toml", "README.md", "MANIFEST.in", "LICENSE"):
                 shutil.copy2(repo / name, source / name)
-            for name in ("src", "skills", "bin"):
+            for name in ("src", "skills", "bin", "docs"):
                 shutil.copytree(repo / name, source / name, symlinks=True,
                                 ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
             build = subprocess.run(
@@ -41,6 +41,8 @@ class TestPackaging(unittest.TestCase):
                 self.assertTrue(entry.mode & 0o111)
                 self.assertEqual(archive.extractfile(entry).read(), (repo / "bin/batonrun").read_bytes())
                 self.assertEqual(archive.extractfile(f"{root_name}/LICENSE").read(), expected_license)
+                guide = "docs/cli-guide.md"
+                self.assertEqual(archive.extractfile(f"{root_name}/{guide}").read(), (repo / guide).read_bytes())
             with zipfile.ZipFile(wheel) as archive:
                 metadata_path, = (name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
                 metadata = message_from_bytes(archive.read(metadata_path))
