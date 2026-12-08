@@ -86,12 +86,18 @@ class OpenCodeOutput(OutputParser):
             text = part.get("text") or event.get("text")
             if isinstance(text, str):
                 self._text.write(text)
-                self.message(text, delta=True)
+                if (not part.get("ignored") and not part.get("synthetic") and part.get("type", "text") == "text"
+                        and part.get("role", event.get("role", "assistant")) == "assistant"):
+                    self.message(text, delta=True, key=(part.get("messageID"), part.get("id")))
         elif kind == "tool_use":
             state = part.get("state") or {}
             status = state.get("status") if isinstance(state, dict) else None
+            metadata = state.get("metadata") if isinstance(state, dict) else None
+            code = metadata.get("exit") if isinstance(metadata, dict) else None
             self.tool(part.get("callID") or part.get("id"), str(part.get("tool") or "tool"),
-                      finished=status in ("completed", "error"))
+                      finished=status in ("completed", "error", "cancelled", "canceled"),
+                      success=status == "completed" and not state.get("error") and code in (None, 0),
+                      new_start=False)
         elif kind == "step_finish":
             tokens = part.get("tokens") or event.get("tokens")
             if isinstance(tokens, dict):
@@ -101,6 +107,8 @@ class OpenCodeOutput(OutputParser):
                 self.parsed.cost_usd = (self.parsed.cost_usd or 0.0) + float(cost)
                 self.parsed.usage["cost_usd"] = self.parsed.cost_usd
             self.final_reply_seen = part.get("reason") in ("stop", "end_turn") and self._text.tell() > 0
+            if self.final_reply_seen:
+                self._pending_message = ""
         elif kind == "error":
             self.parsed.errors.append(str(event.get("error") or event.get("message") or event))
 

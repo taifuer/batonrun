@@ -5,6 +5,7 @@ import fcntl
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from batonrun.adapters.base import OutputParser, activity_preview
-from batonrun.models import TurnInfo, TurnRecord
+from batonrun.models import TurnInfo, TurnRecord, display_text
 from batonrun.private_files import private_opener
 
 
@@ -39,6 +40,9 @@ def _read(turn: TurnInfo | TurnRecord, suffix: str) -> dict:
         if not isinstance(data, dict) or (data.get("task_id"), data.get("turn")) != (turn.task_id, turn.turn_number):
             return {}
         if suffix == ".control.json":
+            if any(not isinstance(data[k], (float, int)) or not math.isfinite(data[k]) or data[k] < 0
+                   for k in ("max_grace_sec", "grace_used_sec") if k in data):
+                return {}
             if "idle_timeout_sec" in data and (
                 not math.isfinite(data["idle_timeout_sec"]) or data["idle_timeout_sec"] < 0
                 or any(v is not None and (not math.isfinite(v) or v < 0)
@@ -54,6 +58,13 @@ def _read(turn: TurnInfo | TurnRecord, suffix: str) -> dict:
               and (data["current_tool_started_at"] is None or math.isfinite(data["current_tool_started_at"]))):
             result = {k: data[k] for k in ("tools_completed", "current_tool", "current_tool_started_at", "events_seen",
                                            "reconnect_count", "last_activity", "last_activity_at", "truncated")}
+            if ("last_agent_message" in data and (data["last_agent_message"] is None or isinstance(data["last_agent_message"], str))
+                    and (data.get("last_agent_message_at") is None or isinstance(data["last_agent_message_at"], str))
+                    and isinstance(data.get("recent_activities"), list)
+                    and all(isinstance(s, str) for s in data["recent_activities"])):
+                result.update(last_agent_message=activity_preview(data["last_agent_message"] or "", 200) or None,
+                              last_agent_message_at=data.get("last_agent_message_at"),
+                              recent_activities=[activity_preview(s) for s in data["recent_activities"][-3:]])
             if isinstance(data.get("idle_since"), (float, int)) and math.isfinite(data["idle_since"]):
                 result["idle_since"] = data["idle_since"]
             return result
@@ -112,7 +123,8 @@ def extend_turn(turn: TurnInfo, add: float | None, owner: Path, *, tool_idle: fl
         if add is not None:
             data["extended_sec"] += add
             data["deadline_at"] += add
-            if not math.isfinite(data["deadline_at"]) or not math.isfinite(data["extended_sec"]):
+            unused_grace = data.get("max_grace_sec", 0) - data.get("grace_used_sec", 0)
+            if not math.isfinite(data["deadline_at"] + max(0, unused_grace)) or not math.isfinite(data["extended_sec"]):
                 raise ValueError("Requested deadline is too large.")
         _write(_sidecar(turn, ".control.json"), data)
         return dict(task_id=turn.task_id, turn_number=turn.turn_number, added_sec=add or 0,
@@ -122,7 +134,7 @@ def extend_turn(turn: TurnInfo, add: float | None, owner: Path, *, tool_idle: fl
                     reasoning_idle_timeout_sec=data.get("reasoning_idle_timeout_sec"))
 
 
-def progress_fields(turn: TurnInfo | None) -> dict[str, Any]:
+def progress_fields(turn: TurnInfo | TurnRecord | None) -> dict[str, Any]:
     data = _read(turn, ".progress.json") if turn and turn.stdout_log else {}
     control = _read(turn, ".control.json") if turn and turn.stdout_log else {}
     running = turn is not None and turn.status == "running" and control.get("open", False)
@@ -147,18 +159,26 @@ def progress_fields(turn: TurnInfo | None) -> dict[str, Any]:
                 idle_elapsed_sec=round(idle_elapsed, 2) if idle_elapsed is not None else None,
                 idle_remaining_sec=round(max(0, idle_limit - idle_elapsed), 2) if idle_limit and idle_elapsed is not None else None,
                 current_tool_elapsed_sec=round(max(0, now - started), 2) if running and started is not None else None,
-                extended_sec=control.get("extended_sec", 0), grace_applied=control.get("grace_applied", False))
+                extended_sec=control.get("extended_sec", 0), grace_applied=control.get("grace_applied", False),
+                grace_used_sec=control.get("grace_used_sec"), max_grace_sec=control.get("max_grace_sec"))
     return data
 
 
 class TurnControl:
     def __init__(self, turn: TurnRecord, deadline: float | None, parser: OutputParser | None = None,
-                 *, grace: float = 0, on_publish: Callable[[], None] | None = None) -> None:
+                 *, grace: float = 0, max_grace: float | None = None, heartbeat_sec: float = 0,
+                 on_publish: Callable[[], None] | None = None) -> None:
         self.turn = turn
         self.original = self.deadline = deadline
         self.parser = parser
         self.on_publish = on_publish
         self.grace = grace
+        self.max_grace = grace if max_grace is None else max_grace
+        self._require_success = max_grace is not None
+        self._grace_used = 0.0
+        self._grants = 0
+        self._granted_at_completion = 0
+        self._heartbeat_sec = heartbeat_sec
         self._next_write = 0.0
         self._next_read = 0.0
         self._idle_start: float | None = None
@@ -169,14 +189,15 @@ class TurnControl:
         self._snapshot: dict | None = None
         self._identity = dict(task_id=turn.task_id, turn=turn.turn_number)
         self._closed = False
-        self._granted = False
 
     def __enter__(self) -> TurnControl:
         now = time.monotonic()
         # Persist an epoch timestamp for observers and only *increments* for the
         # runner. Wall-clock adjustments cannot shorten its monotonic timer.
         self._epoch_offset = time.time() - now
+        self._next_heartbeat = now + self._heartbeat_sec
         data = dict(**self._identity, open=True, extended_sec=0.0, grace_applied=False,
+                    grace_used_sec=0.0, max_grace_sec=self.max_grace,
                     deadline_at=self._epoch_offset + self.original if self.original is not None else None)
         _write(_sidecar(self.turn, ".control.json"), data)
         return self
@@ -240,18 +261,43 @@ class TurnControl:
                         idle_since=self._epoch_offset + since if since is not None else None,
                         last_activity_at=datetime.fromtimestamp(self._epoch_offset + activity, timezone.utc).isoformat()
                         if activity is not None else None)
+        if parser:
+            snapshot.update(parser.progress_messages())
         if snapshot != self._snapshot:
             _write(_sidecar(self.turn, ".progress.json"), snapshot)
             self._snapshot = snapshot
 
+    def heartbeat(self, now: float) -> None:
+        if not self._heartbeat_sec or now < self._next_heartbeat or self._closed or self.parser is None or self._idle_start is None:
+            return
+        self._next_heartbeat = now + self._heartbeat_sec
+        remaining = None
+        if self.original is not None:
+            data = _read(self.turn, ".control.json")
+            deadline = self.original + data["extended_sec"] + self._grace_used if data else self.deadline
+            remaining = round(max(0, deadline - now), 2)
+        message = dict(event="heartbeat", task_id=self.turn.task_id, turn_number=self.turn.turn_number,
+                       elapsed_sec=round(now - self._idle_start, 2), phase="tool" if self.parser.current_tool else "reasoning",
+                       tools_completed=self.parser.tools_completed, remaining_sec=remaining,
+                       near_timeout=remaining is not None and remaining <= 90, last_agent_message=self.parser.last_agent_message)
+        try:
+            print(display_text(json.dumps(message, ensure_ascii=False)), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            self._heartbeat_sec = 0  # Losing an observer must not end the worker.
+
     def total_expired(self, now: float, *, allow_grace: bool) -> bool:
         if self.deadline is None:
             return False
-        completed = self.parser.last_tool_completed_at if self.parser else None
-        active = (allow_grace and self.grace > 0 and not self._granted
-                  and completed is not None and now - completed <= 30)
-        has_tool = self.parser is not None and self.parser.current_tool is not None
-        if now < self.deadline and not (active and has_tool and self.deadline - now <= 120):
+        parser = self.parser
+        grant = min(self.grace, self.max_grace - self._grace_used)
+        active = (grant > 0 and parser is not None
+                  and parser.tools_completed > self._granted_at_completion and parser.last_tool_completed_at is not None
+                  and now - parser.last_tool_completed_at <= 30 and parser.last_tool_success is not False
+                  and (not self._require_success or parser.last_tool_success is True))
+        # A small repeatable grant must move the deadline outside its early window.
+        early_window = min(120, self.grace / 2) if self._require_success else 120
+        early = active and parser.current_tool is not None
+        if now < self.deadline and not (early and self.deadline - now <= early_window):
             return False
         # Consult the control file only at expiry or when eligible for early grace.
         # Serialize this decision with extend so an acknowledged extension wins.
@@ -261,15 +307,22 @@ class TurnControl:
                 return now >= self.deadline
             if not data.get("open"):
                 return True
-            used = data["grace_applied"]
-            self.deadline = self.original + data["extended_sec"] + (self.grace if used else 0)
+            self.deadline = self.original + data["extended_sec"] + self._grace_used
             expired = now >= self.deadline
-            if (active and not used and (expired or (has_tool and self.deadline - now <= 120))
-                    and now < self.deadline + self.grace):
-                self.deadline += self.grace
-                self._granted = True
-                data.update(deadline_at=self._epoch_offset + self.deadline, grace_applied=True)
-                self.turn.warnings.append(f"Granted {self.grace:g}s total-time grace after recent tool completion.")
+            if active and "idle_timeout_sec" in data and self._idle_start is not None:
+                # An acknowledged phase-limit change can precede our next periodic read.
+                self._tool_idle = data["tool_idle_timeout_sec"]
+                self._reasoning_idle = data["reasoning_idle_timeout_sec"]
+                limit, _ = self._phase_limit()
+                since = self._last_activity if self._last_activity is not None else self._idle_start
+                allow_grace = not limit or now - since < limit
+            within_window = expired or (early and self.deadline - now <= early_window)
+            if active and allow_grace and within_window and now < self.deadline + grant:
+                self._granted_at_completion = parser.tools_completed
+                self._grace_used = min(self.max_grace, self._grace_used + grant)
+                self._grants += 1
+                self.deadline = self.original + data["extended_sec"] + self._grace_used
+                data.update(deadline_at=self._epoch_offset + self.deadline, grace_applied=True, grace_used_sec=self._grace_used)
             elif expired:
                 data["open"] = False
                 self._closed = True
@@ -294,3 +347,5 @@ class TurnControl:
     def __exit__(self, *exc: object) -> None:
         self.close_deadline()
         self.publish(None, force=True)
+        if self._grants:
+            self.turn.warnings.append(f"Granted {self._grace_used:g}s total-time grace across {self._grants} extension(s).")

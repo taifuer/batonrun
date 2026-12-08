@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import select
 import sqlite3
 import subprocess
 import sys
@@ -51,6 +52,12 @@ if prompt in ("rollout-model", "other-native-turn"):
     records.extend(dict(timestamp=stamp, ordinal=n, type=k, payload=p) for n, (k, p) in enumerate(rows))
     (root / f"rollout-fixture-{sid}.jsonl").write_text("".join(json.dumps(row) + "\\n" for row in records))
 if prompt == "silent-exit": sys.exit(0)
+if prompt in ("route-no-id", "route-parent", "route-child"):
+    if prompt == "route-parent": emit("thread.started", thread_id=sys.argv[-2])
+    if prompt == "route-child": emit("thread.started", thread_id=sid)
+    with open("ignored-cache", "a") as cache: cache.write("called\\n")
+    print("workspace routing discovery failed", file=sys.stderr)
+    sys.exit(1)
 emit("thread.started", thread_id=sid)
 metadata = dict(model="reported-native", reasoning_effort="max") if prompt.startswith("live") else {}
 if prompt == "other-native-turn": metadata["turn_id"] = "different-turn"
@@ -75,6 +82,7 @@ if prompt.startswith("grace"):
     tool("completed","test")
     time.sleep(.75 if prompt=="grace-ok" else 3)
 if prompt.startswith("live"):
+    emit("item.completed", item=dict(type="agent_message", phase="commentary", text="Checking the build."))
     tool("started","long-test")
     retries(2)
     for n in range(160):
@@ -118,6 +126,193 @@ class RunControls(unittest.TestCase):
     def start(self, prompt, *args, expected=0):
         return json.loads(self.cli("start", "-a", "codex", "-C", self.repo, "-m", prompt, "--json",
                                    *args, expected=expected).stdout)
+
+    def test_watch_pins_task_and_turn_and_finishes_before_next_interval(self):
+        id_file = self.root / "watch.id"
+        with subprocess.Popen([CLI, "start", "-a", "codex", "-C", self.repo, "-m", "live", "--task-id-file", id_file,
+                               "--json"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
+            until = time.monotonic() + 6
+            while not (self.repo / "ready").exists() and time.monotonic() < until:
+                time.sleep(.02)
+            self.assertTrue((self.repo / "ready").exists())
+            tid = id_file.read_text().strip()
+            pinned = BatonrunService(StateStore(self.home)).watch(tid, .02)
+            self.assertEqual(next(pinned)["status"], "running")
+            self.assertEqual(next(pinned)["status"], "running")
+            with subprocess.Popen([CLI, "watch", "--latest", "-C", self.repo, "-a", "codex", "--interval", "600", "--jsonl"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as observer:
+                try:
+                    self.assertTrue(select.select([observer.stdout], [], [], 4)[0])
+                    first = json.loads(observer.stdout.readline())
+                    self.assertEqual((first["task_id"], first["turn_number"], first["status"]), (tid, 1, "running"))
+                    (self.repo / "release").touch()
+                    worker.communicate(timeout=5)
+                    self.assertEqual(worker.returncode, 0)
+                    self.cli("resume", tid, "-m", "follow-up")
+                    self.start("another active task")
+                    # This observer did not read the database between the first and second turns.
+                    terminal = next(pinned)
+                    self.assertEqual((terminal["turn_number"], terminal["status"]), (1, "ok"))
+                    self.assertEqual(list(pinned), [])
+                    out, err = observer.communicate(timeout=4)
+                    self.assertEqual((observer.returncode, err), (0, ""))
+                finally:
+                    (self.repo / "release").touch()
+                    if observer.poll() is None:
+                        observer.terminate()
+            self.assertEqual(len(out.splitlines()), 1)
+            final = json.loads(out)
+            self.assertEqual((final["turn_number"], final["status"], final["task_status"]), (1, "ok", "active"))
+            self.assertEqual(final["last_agent_message"], "Checking the build.")
+            self.assertTrue(final["last_agent_message_at"])
+            self.assertEqual(final["recent_activities"][-1], "Finished long-test")
+            self.assertEqual(json.loads(self.cli("watch", tid, "--turn", 1, "--json").stdout)["turn_number"], 1)
+            self.assertIsNone(json.loads(self.cli("progress", tid, "--json").stdout)["last_agent_message"])
+            self.cli("watch", tid, "--interval", 0, expected=1)
+            self.cli("watch", "--latest", "-C", self.repo, "--jsonl", expected=1)
+            self.cli("progress", tid, "--turn", 9, "--json", expected=1)
+
+    def test_old_sidecar_replays_only_the_bounded_window(self):
+        run = self.start("truncated", expected=1)
+        tid = run["task"]["task_id"]
+        log = Path(run["turn"]["stdout_log"])
+        sidecar = log.with_name("turn-01.progress.json")
+        data = json.loads(sidecar.read_text())
+        self.assertEqual(data.pop("last_agent_message"), "Still working")
+        data.pop("last_agent_message_at")
+        data.pop("recent_activities")
+        data["events_seen"] = 222  # Lifetime count from the old snapshot.
+        sidecar.write_text(json.dumps(data))
+        p = json.loads(self.cli("progress", tid, "--json").stdout)
+        self.assertEqual((p["events_seen"], p["last_agent_message"], p["last_agent_message_at"]), (222, "Still working", None))
+        with log.open("a") as stream:
+            stream.write(json.dumps(dict(type="diagnostic", data="z"*70000)) + "\n")
+        p = json.loads(self.cli("progress", tid, "--json").stdout)
+        self.assertEqual((p["events_seen"], p["last_agent_message"], p["recent_activities"]), (222, None, []))
+
+    def test_heartbeat_is_stderr_only_and_cannot_postpone_tool_idle(self):
+        result = self.cli("start", "-a", "codex", "-C", self.repo, "-m", "tool-quiet", "--heartbeat-sec", ".07",
+                          "--tool-idle-timeout", ".35", "--json", "--compact", expected=1)
+        turn = json.loads(result.stdout)
+        self.assertEqual(turn["timeout_reason"], "tool_idle")
+        beats = [json.loads(line) for line in result.stderr.splitlines()]
+        self.assertGreaterEqual(len(beats), 2)
+        self.assertTrue(all(b["event"] == "heartbeat" and (b["task_id"], b["turn_number"]) == (turn["task_id"], 1)
+                            for b in beats))
+        self.assertEqual((beats[-1]["phase"], beats[-1]["tools_completed"]), ("tool", 1))
+        watch = self.cli("watch", turn["task_id"], "--jsonl")
+        self.assertEqual(json.loads(watch.stdout)["status"], "timeout")
+        for action in (["resume", turn["task_id"]], ["fork", "-a", "codex", "-C", self.repo, "--from", "parent"]):
+            run = self.cli(*action, "-m", "think-quiet", "--heartbeat-sec", ".12",
+                           "--grace-on-active", "5", "--max-grace", "12", "--json")
+            completed = json.loads(run.stdout)["turn"]
+            self.assertEqual(completed["status"], "ok")
+            snapshot = json.loads(self.cli("progress", completed["task_id"], "--json").stdout)
+            self.assertEqual((snapshot["grace_used_sec"], snapshot["max_grace_sec"]), (0, 12))
+            self.assertIn('"event": "heartbeat"', run.stderr)
+
+    def test_cumulative_grace_requires_distinct_success_and_preserves_manual_extension(self):
+        tid = self.start("ok")["task"]["task_id"]
+        service = BatonrunService(StateStore(self.home))
+        task = service.store.get_task(tid)
+        reservation = service._new_turn(task, "resume", "codex", "review", task.active_session_id)
+        clock = time.monotonic()
+        parser = get_adapter("codex").output_parser()
+
+        def finish(tool_id, success, elapsed):
+            with patch("time.monotonic", return_value=clock + elapsed):
+                parser.tool(tool_id, tool_id, finished=True, success=success)
+
+        with service.store.running_turn(reservation) as turn:
+            with TurnControl(turn, clock + 50, parser, grace=10, max_grace=25) as control:
+                parser.tool("long", "long", finished=False)
+                finish("unconfirmed", None, 45)
+                self.assertFalse(control.total_expired(clock + 46, allow_grace=True))
+                self.assertEqual(control.deadline, clock + 50)
+                finish("one", True, 46)
+                self.assertFalse(control.total_expired(clock + 46, allow_grace=True))
+                self.assertEqual(control.deadline, clock + 60)
+                finish("one", True, 55)
+                self.assertFalse(control.total_expired(clock + 55, allow_grace=True))
+                finish("failed", False, 56)
+                self.assertFalse(control.total_expired(clock + 56, allow_grace=True))
+                self.assertEqual(control.deadline, clock + 60)
+                service.extend(tid, 7, turn.turn_number)
+                finish("two", True, 58)
+                self.assertFalse(control.total_expired(clock + 58, allow_grace=True))
+                self.assertEqual(control.deadline, clock + 67)
+                self.assertFalse(control.total_expired(clock + 65, allow_grace=True))
+                finish("three", True, 73)
+                self.assertFalse(control.total_expired(clock + 73, allow_grace=True))
+                self.assertEqual(control.deadline, clock + 82)
+                p = service.progress(tid)
+                self.assertEqual((p["extended_sec"], p["grace_used_sec"], p["max_grace_sec"]), (7, 25, 25))
+                finish("four", True, 81)
+                self.assertTrue(control.total_expired(clock + 82, allow_grace=True))
+            turn.status, turn.exit_code = "timeout", -124
+        self.assertIn("3 extension", turn.warnings[-1])
+        self.cli("start", "-a", "codex", "-C", self.repo, "-m", "invalid", "--max-grace", 60, expected=1)
+        self.assertEqual(len(service.store.list_tasks()), 1)
+
+    def test_network_failure_guidance_uses_verified_child_and_never_redispatches(self):
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        (self.repo / ".gitignore").write_text("ignored-cache\n")
+        for prompt in ("route-no-id", "route-parent", "route-child"):
+            args = ["start"] if prompt == "route-no-id" else ["fork", "--from", "parent"]
+            result = self.cli(*args, "-a", "codex", "-C", self.repo, "-m", prompt, "--json", "--compact", expected=1)
+            report = json.loads(result.stdout)
+            tid = report["task_id"]
+            advice = report["recovery"]
+            self.assertEqual((advice["kind"], advice["dispatch"], advice["work_observed"]), ("transport_error", "attempted", False))
+            self.assertEqual(report["changed_count"], 0)
+            self.assertEqual(advice["next_action"], "inspect_then_resume" if prompt == "route-child" else "inspect_then_redispatch")
+            self.assertEqual(report["task_status"], "active" if prompt == "route-child" else "failed")
+            self.assertEqual(json.loads(self.cli("show", tid, "--json").stdout)["turns"][0]["recovery"], advice)
+            self.assertIn(advice["hint"], self.cli("show", tid).stdout)
+            if prompt != "route-child":
+                self.cli("status", tid, "archived", "--note", "superseded")
+        self.assertEqual((self.repo / "ignored-cache").read_text().splitlines(), ["called"]*3)
+        self.assertNotIn("recovery", self.start("recovered")["turn"])
+
+    def test_grace_rechecks_a_concurrent_phase_limit_change(self):
+        tid = self.start("ok")["task"]["task_id"]
+        service = BatonrunService(StateStore(self.home))
+        for old_limit, new_limit in ((2, 0), (0, 2)):
+            task = service.store.get_task(tid)
+            turn = service._new_turn(task, "resume", "codex", "review", task.active_session_id)
+            clock = time.monotonic()
+            parser = get_adapter("codex").output_parser()
+            with service.store.running_turn(turn), TurnControl(turn, clock + 10, parser, grace=5, max_grace=10) as control:
+                control.start_idle(clock, 0, old_limit, None)
+                parser.tool("long", "long", finished=False)
+                with patch("time.monotonic", return_value=clock + 2):
+                    parser.tool("check", "verify", finished=True, success=True)
+                control.publish(clock + 2)
+                service.extend(tid, number=turn.turn_number, tool_idle=new_limit)
+                expired = control.total_expired(clock + 10, allow_grace=old_limit == 0)
+                self.assertEqual(expired, new_limit > 0)
+                self.assertEqual(service.progress(tid)["grace_used_sec"], 0 if expired else 5)
+                turn.status, turn.exit_code = "ok", 0
+
+    def test_inline_timings_success_errors_and_legacy_array(self):
+        tid = self.start("ok")["task"]["task_id"]
+        for command in (["progress", tid, "--compact"], ["show", tid, "--compact"], ["show", tid, "--last"],
+                        ["status", tid, "--note", "checked"], ["list"]):
+            result = self.cli(*command, "--json", "--include-timings")
+            data = json.loads(result.stdout + result.stderr)
+            self.assertEqual(set(data["timings_ms"]), {"total", "database", "recovery"})
+            if command == ["list"]:
+                self.assertEqual(data["tasks"][0]["task_id"], tid)
+        self.assertIsInstance(json.loads(self.cli("list", "--json").stdout), list)
+        result = self.cli("progress", "missing", "--json", "--include-timings", expected=1)
+        error = json.loads(result.stdout + result.stderr)
+        self.assertIn("error", error)
+        self.assertIn("timings_ms", error)
+        result = self.cli("progress", tid, "--json", "--timings")
+        self.assertNotIn("timings_ms", json.loads(result.stdout))
+        self.assertIn("timings_ms", json.loads(result.stderr))
+        self.cli("progress", tid, "--json", "--timings", "--include-timings", expected=2)
+        self.cli("show", tid, "--json", "--diff", "--include-timings", expected=1)
 
     def test_worker_files_are_owner_only_with_an_open_umask(self):
         subprocess.run(["git", "init", "-q", self.repo], check=True)

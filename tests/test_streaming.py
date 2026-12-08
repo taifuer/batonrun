@@ -24,6 +24,159 @@ class TestStreaming(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
+    def test_intermediate_messages_survive_tools_and_final_replies_on_all_four_clis(self):
+        codex = lambda kind, **item: dict(type="item." + kind, item=item)
+        claude = lambda role, *blocks: dict(type=role, message={"content": list(blocks)})
+        agy = lambda **data: dict(event="step_update", step_update=data)
+        cases = {
+            "codex": [
+                codex("completed", type="agent_message", phase="commentary", text="Checking\n tests"),
+                codex("completed", type="reasoning", text="private"),
+                codex("completed", type="command_execution", id="a", command="verify", exit_code=0),
+                codex("completed", type="agent_message", phase="final_answer", text="final"),
+            ],
+            "claude": [
+                claude("assistant", dict(type="text", text="Checking tests"), dict(type="thinking", thinking="private")),
+                claude("assistant", dict(type="tool_use", id="a", name="verify")),
+                claude("user", dict(type="tool_result", tool_use_id="a", content="raw output")),
+                dict(type="result", result="final"),
+            ],
+            "opencode": [
+                dict(type="text", part=dict(text="Checking ")), dict(type="text", part=dict(text="tests")),
+                dict(type="reasoning", part=dict(text="private")),
+                dict(type="tool_use", part=dict(callID="a", tool="verify", state=dict(status="completed"))),
+                dict(type="text", part=dict(text="final")), dict(type="step_finish", part=dict(reason="stop")),
+            ],
+            "agy": [
+                agy(step_type="agent_response", text_delta="Checking "), agy(step_type="agent_response", text_delta="tests"),
+                agy(step_type="thinking", text_delta="private"),
+                agy(step_type="tool", step_index=0, state="DONE", tool_info=dict(name="verify")),
+                dict(event="result", result=dict(status="SUCCESS", response="final")),
+            ],
+        }
+        for agent, rows in cases.items():
+            with self.subTest(agent=agent):
+                parser = get_adapter(agent).output_parser()
+                for event in rows:
+                    parser.feed(json.dumps(event))
+                messages = parser.progress_messages()
+                self.assertEqual(messages["last_agent_message"], "Checking tests")
+                self.assertIsNotNone(messages["last_agent_message_at"])
+                self.assertEqual(messages["recent_activities"][-1], "Finished verify")
+                self.assertTrue(parser.last_tool_success)
+                path = self.root / agent
+                path.write_text("\n".join(map(json.dumps, rows)))
+                replay = read_progress(agent, path)
+                self.assertEqual(replay["last_agent_message"], "Checking tests")
+                self.assertIsNone(replay["last_agent_message_at"])
+                # The closing text and terminal event alone cannot establish intermediate progress.
+                path.write_text(json.dumps(rows[-1] if agent != "opencode" else rows[-2]))
+                self.assertIsNone(read_progress(agent, path)["last_agent_message"])
+
+    def test_tool_overlap_duplicate_events_and_bounded_progress(self):
+        parser = get_adapter("codex").output_parser()
+        parser.tool("a", "first", finished=False)
+        parser.message("final-looking unphased text")
+        parser.tool("a", "first", finished=True, success=True)
+        self.assertIsNone(parser.last_agent_message)
+        parser.message("检" * 250, intermediate=True)
+        stamp = parser.last_agent_message_at
+        parser.tool("b", "second\n tool", finished=False)
+        parser.tool("b", "second tool", finished=False)
+        parser.tool("c", "third", finished=False)
+        parser.tool("c", "third", finished=True, success=False)
+        parser.tool("c", "third", finished=True, success=True)
+        self.assertEqual(parser.last_agent_message, "检" * 199 + "…")
+        self.assertEqual(parser.last_agent_message_at, stamp)
+        self.assertEqual(list(parser.recent_activities), ["Running second tool", "Running third", "Failed third"])
+        self.assertEqual((parser.current_tool, parser.tools_completed, parser.last_tool_success), ("second tool", 2, False))
+        parser.feed('{"type":"turn.started"}')
+        self.assertIsNone(parser.last_agent_message)
+
+    def test_failed_or_anonymous_tools_cannot_confirm_success_for_renewal(self):
+        cases = {
+            "codex": dict(type="item.completed", item=dict(id="a", type="command_execution", status="completed", exit_code=1)),
+            "claude": dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="a", is_error=True)])),
+            "opencode": dict(type="tool_use", part=dict(callID="a", state=dict(status="completed", metadata=dict(exit=1)))),
+            "agy": dict(event="step_update", step_update=dict(step_index=3, state="DONE", tool_info=dict(error="denied"))),
+        }
+        for agent, event in cases.items():
+            with self.subTest(agent=agent):
+                parser = get_adapter(agent).output_parser()
+                parser.feed(json.dumps(event))
+                self.assertEqual(parser.tools_completed, 1)
+                self.assertIs(parser.last_tool_success, False)
+                parser.tool(None, "anonymous", finished=True, success=True)
+                self.assertIsNone(parser.last_tool_success)
+
+    def test_user_private_and_untyped_tool_text_never_becomes_a_worker_update(self):
+        events = {
+            "codex": dict(type="item.completed", item=dict(type="message", content=[dict(type="input_text", text="user")])),
+            "opencode": dict(type="text", part=dict(role="user", text="user")),
+            "agy": dict(event="step_update", step_update=dict(text="raw tool output", tool_info=dict(name="shell"))),
+            "claude": dict(type="assistant", message=dict(content=[dict(type="thinking", thinking="private")])),
+        }
+        for agent, event in events.items():
+            with self.subTest(agent=agent):
+                parser = get_adapter(agent).output_parser()
+                parser.feed(json.dumps(event))
+                parser.tool("new", "verify", finished=False)
+                self.assertIsNone(parser.last_agent_message)
+        parser = get_adapter("claude").output_parser()
+        parser.feed(json.dumps(dict(type="assistant", message=dict(content=[
+            dict(type="tool_use", id="a", name="agent"), dict(type="text", text="Possible final reply")]))))
+        parser.feed(json.dumps(dict(type="assistant", parent_tool_use_id="a", message=dict(content=[
+            dict(type="tool_use", id="b", name="nested")]))))
+        self.assertIsNone(parser.last_agent_message)
+
+    def test_clipped_log_with_an_orphan_tool_completion_cannot_confirm_ambiguous_text(self):
+        tool = dict(type="command_execution", id="long", command="long test")
+        rows = [dict(type="item.started", item=tool), dict(type="padding", unused="x"*70000),
+                dict(type="item.completed", item=dict(type="agent_message", text="Possible final reply")),
+                dict(type="item.completed", item=tool)]
+        path = self.root / "clipped"
+        path.write_text("\n".join(map(json.dumps, rows)))
+        p = read_progress("codex", path)
+        self.assertTrue(p["truncated"])
+        self.assertIsNone(p["last_agent_message"])
+        self.assertEqual(p["recent_activities"], ["Finished long test"])
+
+    def test_same_name_anonymous_tools_keep_phase_until_both_finish(self):
+        parser = get_adapter("codex").output_parser()
+        def emit(kind, **fields):
+            parser.feed(json.dumps(dict(type="item." + kind, item=dict(type="command_execution", command="verify", **fields))))
+        emit("started", id="verify")
+        emit("started")
+        emit("started")
+        emit("updated")
+        emit("completed", exit_code=0)
+        self.assertEqual(parser.current_tool, "verify")
+        self.assertIsNone(parser.current_tool_started_at)
+        self.assertIsNone(parser.last_tool_success)
+        emit("completed", exit_code=0)
+        self.assertEqual(parser.current_tool, "verify")  # The explicitly identified tool is still open.
+        self.assertIsNotNone(parser.current_tool_started_at)
+        emit("completed", exit_code=0, id="verify")
+        self.assertIsNone(parser.current_tool)
+        self.assertEqual(parser.tools_completed, 3)
+
+        # A provider publishing only status snapshots can repeat ACTIVE for the same anonymous step.
+        parser = get_adapter("agy").output_parser()
+        for state in ("ACTIVE", "ACTIVE", "DONE"):
+            parser.feed(json.dumps(dict(event="step_update", step_update=dict(state=state, tool_info=dict(name="verify")))))
+        self.assertIsNone(parser.current_tool)
+        self.assertEqual(parser.tools_completed, 1)
+
+        parser = get_adapter("claude").output_parser()
+        parser.feed(json.dumps(dict(type="assistant", message=dict(content=[
+            dict(type="tool_use", name="first"), dict(type="tool_use", name="second")]))))
+        end = json.dumps(dict(type="user", message=dict(content=[dict(type="tool_result")])))
+        parser.feed(end)
+        self.assertEqual(parser.current_tool, "tool")
+        self.assertIsNone(parser.current_tool_started_at)
+        parser.feed(end)
+        self.assertIsNone(parser.current_tool)
+
     def test_large_stdout_spools_full_bytes_and_keeps_early_id(self) -> None:
         output = self.root / "stdout.log"
         script = """

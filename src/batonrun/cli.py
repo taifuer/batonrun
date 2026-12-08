@@ -17,7 +17,7 @@ from batonrun import __version__
 from batonrun.adapters import SUPPORTED_AGENTS
 from batonrun.adapters.base import format_transcript_markdown
 from batonrun.models import MANUAL_SEED_CHARS, PERMISSION_MODES, TASK_STATUSES, TaskRecord, TurnRecord, display_text
-from batonrun.service import BatonrunService, ExecutionReport
+from batonrun.service import BatonrunService, ExecutionReport, recovery_advice, turn_details
 from batonrun.state import StateStore
 
 
@@ -102,6 +102,9 @@ def _compact_turn(task: TaskRecord, turn: TurnRecord | None) -> dict[str, Any]:
                     stderr_log=turn.stderr_log, last_md=str(path) if path else None, **asdict(turn.model_settings),
                     errors=[_preview(s, 150) for s in turn.errors[:2]], error_count=len(turn.errors),
                     warnings=[_preview(s, 150) for s in turn.warnings[:2]], warning_count=len(turn.warnings))
+        advice = recovery_advice(task, turn)
+        if advice:
+            data["recovery"] = advice
     return data
 
 
@@ -146,6 +149,9 @@ def _print_report(report: ExecutionReport, *, as_json: bool, compact: bool = Fal
         _print_text(f"WARNING:    {w}")
     for e in turn.errors:
         _print_text(f"ERROR:      {e}")
+    advice = recovery_advice(t, turn)
+    if advice:
+        _print_text(f"Recovery ({advice['kind']}): {advice['hint']}")
     print("\n--- Worker Summary ---")
     if turn.status == "no_reply":
         print("No final reply was recorded. Review this turn's warnings and changes before retrying.")
@@ -200,7 +206,11 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
                         help="Idle seconds with no reported active tool. High effort can be silent for 3–5 minutes. "
                              "Defaults to --idle-timeout; 0 disables this phase limit.")
     parser.add_argument("--grace-on-active", type=_seconds, default=0,
-                        help="One total-time extension after a tool finishes in the last 30s: at expiry, or in the last 120s with another tool active")
+                        help="Seconds of total-time grace for recent tool completion (one grant by default)")
+    parser.add_argument("--max-grace", type=_seconds,
+                        help="Total automatic grace budget for this turn. Each grant requires a distinct recent successful tool.")
+    parser.add_argument("--heartbeat-sec", type=_seconds, default=0,
+                        help="Write one JSON heartbeat to stderr at this interval while the worker runs (0 disables)")
     parser.add_argument("--stream", action="store_true", help="Mirror worker stderr progress live")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     parser.add_argument("--compact", action="store_true", help="With --json, print a short result for the leader")
@@ -334,13 +344,19 @@ def build_parser() -> argparse.ArgumentParser:
     view.add_argument("--compact", action="store_true", help="With --json, summarize the selected or latest turn")
 
     p_progress = sub.add_parser("progress", help="Read current activity or the last completed turn")
-    for reader in (p_show, p_progress):
+    p_watch = sub.add_parser("watch", help="Report progress until the selected turn finishes")
+    for reader in (p_show, p_progress, p_watch):
         target = reader.add_mutually_exclusive_group(required=True)
         target.add_argument("task_id", nargs="?", help="Task ID or unambiguous prefix")
         target.add_argument("--latest", action="store_true", help="Select the only active task in this project")
         reader.add_argument("--project", "-C", help="Project for --latest (default: current directory)")
         reader.add_argument("--agent", "-a", choices=SUPPORTED_AGENTS, help="Narrow --latest to this worker")
     p_progress.add_argument("--json", action="store_true")
+    p_progress.add_argument("--compact", action="store_true", help="Print JSON on a single line")
+    for reader in (p_progress, p_watch):
+        reader.add_argument("--turn", type=int, help="Observe this exact turn (default: current turn at startup)")
+    p_watch.add_argument("--interval", type=_seconds, default=600, help="Seconds between reports (default: 600)")
+    p_watch.add_argument("--jsonl", "--json", dest="json", action="store_true", help="Write one JSON object per report")
 
     p_extend = sub.add_parser("extend", help="Extend the current worker or check without restarting it")
     p_extend.add_argument("task_id")
@@ -360,7 +376,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--require-check", action="store_true", help="Only mark done if the latest turn is a passing check")
     p_stat.add_argument("--json", action="store_true")
     for command in (p_tasks, p_progress, p_stat, p_show):
-        command.add_argument("--timings", action="store_true", help="Write command, database and recovery timings to stderr")
+        timing = command.add_mutually_exclusive_group()
+        timing.add_argument("--timings", action="store_true", help="Write command, database and recovery timings to stderr")
+        timing.add_argument("--include-timings", action="store_true", help="Include timings_ms in the JSON result (list uses a tasks array)")
 
     # check
     p_chk = sub.add_parser("check", help="Run an independent verification command in the task workdir")
@@ -403,11 +421,27 @@ def main(argv: list[str] | None = None) -> int:
                 break
         argv = ["check", *argv[2:end], argv[1], *argv[end:]]
     args = parser.parse_args(argv)
-    metadata = args.command in ("progress", "tasks", "list", "status", "extend", "show", "inspect")
+    metadata = args.command in ("progress", "watch", "tasks", "list", "status", "extend", "show", "inspect")
     service = BatonrunService(StateStore(busy_timeout=1.0 if metadata else 30.0))
 
+    def timings() -> dict[str, float]:
+        store = service.store
+        return dict(total=round((time.monotonic() - started) * 1000, 2),
+                    database=round((store.state_seconds - store.recovery_seconds) * 1000, 2),
+                    recovery=round(store.recovery_seconds * 1000, 2))
+
+    def metadata_json(data: dict | list, *, compact: bool = False) -> None:
+        if getattr(args, "include_timings", False):
+            data = {"tasks": data} if isinstance(data, list) else data
+            data = {**data, "timings_ms": timings()}
+        _print_json(data, compact=compact)
+
     try:
-        if args.command in ("progress", "show", "inspect"):
+        if getattr(args, "include_timings", False) and (
+            not args.json or getattr(args, "log", False) or getattr(args, "diff", False)
+        ):
+            raise ValueError("--include-timings requires JSON output without --log or --diff.")
+        if args.command in ("progress", "watch", "show", "inspect"):
             if args.latest:
                 scope = args.project or "."
                 matches = service.store.list_tasks(project_dir=scope, agent=args.agent, limit=2)
@@ -507,6 +541,8 @@ def main(argv: list[str] | None = None) -> int:
                 tool_idle_timeout_sec=args.tool_idle_timeout,
                 reasoning_idle_timeout_sec=args.reasoning_idle_timeout,
                 grace_on_active_sec=args.grace_on_active,
+                max_grace_sec=args.max_grace,
+                heartbeat_sec=args.heartbeat_sec,
                 lock_wait_sec=args.lock_wait,
                 stream_stderr=args.stream,
             )
@@ -537,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
                 tool_idle_timeout_sec=args.tool_idle_timeout,
                 reasoning_idle_timeout_sec=args.reasoning_idle_timeout,
                 grace_on_active_sec=args.grace_on_active,
+                max_grace_sec=args.max_grace,
+                heartbeat_sec=args.heartbeat_sec,
                 lock_wait_sec=args.lock_wait,
                 stream_stderr=args.stream,
                 strict_native_fork=args.strict_native_fork,
@@ -565,6 +603,8 @@ def main(argv: list[str] | None = None) -> int:
                 tool_idle_timeout_sec=args.tool_idle_timeout,
                 reasoning_idle_timeout_sec=args.reasoning_idle_timeout,
                 grace_on_active_sec=args.grace_on_active,
+                max_grace_sec=args.max_grace,
+                heartbeat_sec=args.heartbeat_sec,
                 lock_wait_sec=args.lock_wait,
                 stream_stderr=args.stream,
                 reopen=args.reopen,
@@ -572,10 +612,28 @@ def main(argv: list[str] | None = None) -> int:
             _print_report(report, as_json=args.json, compact=args.compact)
             return 0 if report.turn.status == "ok" else 1
 
+        if args.command == "watch":
+            try:
+                for snapshot in service.watch(args.task_id, args.interval, args.turn):
+                    if args.json:
+                        _print_json(snapshot, compact=True)
+                    else:
+                        line = (f"{snapshot['task_id']} turn={snapshot['turn_number']} {snapshot['status']} "
+                                f"elapsed={snapshot['elapsed_sec']}s tools={snapshot['tools_completed']}")
+                        if snapshot["phase"]:
+                            line += f" phase={snapshot['phase']}"
+                        if snapshot["remaining_sec"] is not None:
+                            line += f" remaining={snapshot['remaining_sec']}s"
+                        _print_text(line + "  " + (snapshot["last_agent_message"] or snapshot["last_activity"]))
+                    sys.stdout.flush()
+            except KeyboardInterrupt:
+                return 130
+            return 0
+
         if args.command == "progress":
-            progress = service.progress(args.task_id)
+            progress = service.progress(args.task_id, args.turn)
             if args.json:
-                _print_json(progress)
+                metadata_json(progress, compact=args.compact)
             else:
                 _print_text(f"{progress['task_id']}  turn={progress['turn_number']}  "
                       f"{progress['status']}  elapsed={progress['elapsed_sec']}s")
@@ -597,6 +655,8 @@ def main(argv: list[str] | None = None) -> int:
                     _print_text(f"Tools completed{scope}: {progress['tools_completed']}")
                 if progress.get("last_activity") or progress.get("last_activity_at"):
                     _print_text(f"Last activity: {progress.get('last_activity_at') or ''}  {progress['last_activity']}")
+                if progress["last_agent_message"]:
+                    _print_text(f"Worker update: {progress['last_agent_message']}")
                 if progress.get("stdout_log"):
                     _print_text(f"Log: {progress['stdout_log']}")
             return 0
@@ -623,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
             )
             if args.json:
-                _print_json([t.to_dict() for t in tasks])
+                metadata_json([t.to_dict() for t in tasks])
             elif not tasks:
                 print("No tracked tasks found.")
             else:
@@ -644,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.last:
                 reply = service.last_reply(args.task_id, args.turn)
                 if args.json:
-                    _print_json(reply)
+                    metadata_json(reply)
                 else:
                     for warning in reply["warnings"]:
                         _print_text(f"WARNING: {warning}", file=sys.stderr)
@@ -688,10 +748,10 @@ def main(argv: list[str] | None = None) -> int:
                     shutil.copyfileobj(log, sys.stdout)
                 return 0
             if args.compact:
-                _print_json(_compact_turn(task, selected_turn), compact=True)
+                metadata_json(_compact_turn(task, selected_turn), compact=True)
                 return 0
             if args.json:
-                _print_json({"task": task.to_dict(), "turns": [x.to_dict() for x in turns]})
+                metadata_json({"task": task.to_dict(), "turns": [turn_details(task, x) for x in turns]})
                 return 0
             _print_text(f"Task:       {task.task_id} ({task.title})")
             _print_text(f"Status:     {task.status}  |  Agent: {task.agent}  |  Isolation: {task.isolation}")
@@ -713,6 +773,9 @@ def main(argv: list[str] | None = None) -> int:
                     _print_text(f"      summary: {first_line}")
                 for warning in tr.warnings:
                     _print_text(f"      warning: {warning}")
+                advice = recovery_advice(task, tr)
+                if advice:
+                    _print_text(f"      recovery ({advice['kind']}): {advice['hint']}")
             return 0
 
         if args.command == "status":
@@ -723,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.task_id, status=args.new_status, append_note=args.note, require_check=args.require_check
             )
             if args.json:
-                _print_json(updated.to_dict())
+                metadata_json(updated.to_dict())
             else:
                 _print_text(f"Updated {updated.task_id}: status={updated.status}")
             return 0
@@ -775,17 +838,14 @@ def main(argv: list[str] | None = None) -> int:
         if metadata and isinstance(exc, sqlite3.OperationalError) and ("locked" in message or "busy" in message):
             message += ". Another process holds the BatonRun database lock. Retry after its transaction finishes."
         if getattr(args, "json", False):
-            _print_json({"error": message, "error_type": type(exc).__name__})
+            metadata_json({"error": message, "error_type": type(exc).__name__},
+                          compact=args.command == "watch" or getattr(args, "compact", False))
         else:
             _print_text(f"Error: {message}", file=sys.stderr)
         return 1
     finally:
         if getattr(args, "timings", False):
-            store = service.store
-            milliseconds = dict(total=round((time.monotonic() - started) * 1000, 2),
-                                database=round((store.state_seconds - store.recovery_seconds) * 1000, 2),
-                                recovery=round(store.recovery_seconds * 1000, 2))
-            _print_text(json.dumps({"timings_ms": milliseconds}), file=sys.stderr)
+            _print_text(json.dumps({"timings_ms": timings()}), file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -45,9 +45,11 @@ If you are using a BatonRun checkout and the command is missing from PATH, use t
    - Deliver Markdown and code with `--prompt-file FILE`. For generated instructions use `--prompt-file - <<'TASK'` and finish with `TASK` on its own line. The quoted delimiter preserves backticks and dollar signs that the shell would expand inside double quotes.
    - When launching a background worker, add `--task-id-file PATH` using a fresh path in an existing private directory. Once this file appears, its one line is the committed task ID. Use that ID and the turn number for changes. For reads, `progress --latest -C . --agent codex` and `show --latest -C .` select a single active match. Use `list -C .` to resolve ambiguity.
    - Add `--json --compact` for the task ID, outcome and `last_md` path. Use `show <TASK_ID> --last` for the complete reply, including successful legacy replies stored in the database. Add `--turn N` for a particular worker turn.
-   - Use `progress <TASK_ID> --json` to check `phase`, `idle_elapsed_sec`, `idle_remaining_sec`, `remaining_sec` and `near_timeout`. A tool that redirects its output can stay quiet for several minutes. Allow 480–600 seconds for long browser tests or use `--tool-idle-timeout 0` with a finite total limit. Reasoning can also be silent. A phase limit measures time since the last output byte.
+   - For a long dispatch, use `watch <TASK_ID> --turn N --interval 600 --jsonl` in a second process, or add `--heartbeat-sec 600` to the dispatch to receive JSON lines on stderr. Watch emits an initial snapshot and stops as soon as the pinned turn finishes, even when the task stays active. Stop any associated host timer at that point.
+   - If the user needs periodic chat updates and the host supports scheduled wakeups, bind the timer to the task and turn. Read `last_agent_message`, its timestamp and `recent_activities`. When the message is null, report the observed activity and elapsed time. With a 600-second reporting interval, review outstanding work and the time budget when `remaining_sec < 900`. Assign one Leader to extend the explicit turn if needed. The `near_timeout` flag covers only the final 90 seconds.
+   - Set total and idle limits for the expected work. A tool redirecting test output can stay quiet for minutes. For a 45–55 minute implementation an example is `--timeout 4200 --tool-idle-timeout 900 --reasoning-idle-timeout 0`. Heartbeats use the wrapper's clock. Only worker output resets its idle timer.
    - For separate implementation work, repeat `--seed-summary FILE` for each reviewed report in handoff order. Their combined budget is 32,000 characters, including headings. `--auto-seed` uses the latest worker reply and target Git history with its own 12,000-character default. Check agy's history source after a rewind.
-   - Use the requested and effective model/effort fields to answer questions about the current turn. Each effective field carries the native source when available. OpenCode 2.x requires an explicit model to select a variant. For a failed or timed-out turn, inspect its logs, changes and session ID before resuming the outstanding work.
+   - Use the requested and effective model/effort fields to answer questions about the current turn. Each effective field carries the native source when available. OpenCode 2.x requires an explicit model to select a variant. For an initial dispatch failure, inspect the logs, workdir and `recovery` advice. Resume a verified child with the same task ID. A transport failure can leave local or remote effects even with zero completed tools and an empty Git diff. If redispatch is appropriate, use a fresh receipt path and archive the superseded task with a note.
 
 4. **Verify objective evidence, never trust self-reports alone**:
    - Inspect `changed_files`, `diff_stat`, and `batonrun show <TASK_ID> --diff`.
@@ -77,13 +79,15 @@ batonrun start -a codex -C . --permission write --effort medium --timeout 900 \
 # Give an implementation worker two reviewed reports in order.
 batonrun fork -a codex -C . --from "$source_id" --permission write --timeout 3000 \
   --seed-summary design.md --seed-summary review.md --tool-idle-timeout 600 \
-  --reasoning-idle-timeout 0 --grace-on-active 300 --prompt-file implementation.md --json --compact
+  --reasoning-idle-timeout 0 --grace-on-active 300 --max-grace 1200 --prompt-file implementation.md --json --compact
 
 # A final test is still running. Extend this exact turn and adjust its tool idle limit.
 batonrun extend "$task_id" --turn "$turn_number" --add 900 --tool-idle-timeout 600 --json
 ```
 
-`--grace-on-active` permits one automatic extension after recent tool completion. An explicit `extend` can adjust a phase limit on its own, including when the total timeout is unlimited. For slow queries, add `--timings` to `progress`, `list`, `show` or `status` and read the database and recovery durations on stderr.
+`--grace-on-active` alone permits one grant. With `--max-grace`, each grant requires a distinct recent successful tool and the sum of automatic grants cannot exceed that turn's cap. A silent test may need a manual extension. Explicit `extend --add` uses a separate budget. Phase limits can be adjusted independently even with an unlimited total timeout.
+
+For a caller combining stdout and stderr, use `progress --json --include-timings` to obtain a single object including `timings_ms`. Use `--timings` for separate stderr measurements.
 
 ## Supported Worker Agents
 

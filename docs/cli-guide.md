@@ -144,13 +144,39 @@ TASK
 
 `progress --json` 的 `phase` 为 `tool` 或 `reasoning`，后者表示当前没有已报告的活动工具。`idle_elapsed_sec` 从最近收到输出字节时起算，启动后尚无输出时从执行开始起算。`idle_timeout_sec` 是本阶段生效的阈值，`idle_remaining_sec` 是距阶段超时的秒数。改阈值会沿用已静默的时间。已关闭的倒计时、旧记录的未知时间或已结束的轮次显示 `null`。在执行中的有限总时限剩余 90 秒以内，`near_timeout` 为真。
 
-`last_activity` 是最多 160 个字符的单行预览，完整输出保留在日志中。正常运行的 worker 定期原子保存进度。读取旧记录或损坏的快照时，使用 stdout 末尾 64 KiB 和 stderr 末尾 4 KiB，`truncated=true` 表示计数只覆盖窗口。排查查询耗时可以运行 `batonrun progress <任务号> --timings --json`。stderr 单独输出命令总耗时、数据库访问和中断恢复的毫秒数，stdout JSON 可照常解析。`tasks/list`、`status` 和 `show/inspect` 也支持此选项。
+`last_agent_message` 保留本轮最近一条可确认的公开阶段说明，合并为单行，最多 200 字。工具输出和最终答复各有自己的位置。原生事件尚未给出可确认的阶段说明时，该字段为 `null`。`last_agent_message_at` 是 BatonRun 收到说明的时间。`recent_activities` 按先后顺序列出最近三条工具活动，`last_activity` 是最近活动的 160 字预览。读取旧记录或损坏的快照时，最多回看 stdout 末尾 64 KiB 和 stderr 末尾 4 KiB。回看范围外的说明为 `null`。从日志找回说明时，原始接收时间也为 `null`。由日志重建的计数在窗口被截断时带有 `truncated=true`。并行工具有明确开始事件但缺少调用 ID 时，BatonRun 跟踪尚未结束的数量。无法判定哪一个调用仍在执行时，工具耗时显示为 `null`。
+
+### 定时查看长任务
+
+```bash
+# 在另一个终端观察某一轮，每 10 分钟输出一行 JSON。
+batonrun watch t_00000001 --turn 1 --interval 600 --jsonl
+
+# 单次查询，在合并 stdout 和 stderr 的调用器中取得一个 JSON 对象。
+batonrun progress t_00000001 --turn 1 --json --include-timings
+```
+
+`watch` 在启动时固定任务号和轮次，立即输出一次，到汇报间隔再输出。检测到该轮结束会立即给出最后一条并退出，即使任务仍为 `active` 或已经有后续轮次。观察已结束的轮次只输出一次。省略 `--jsonl` 可阅读单行摘要，按 Ctrl-C 可停止观察。成功读取终态时命令返回 0，自动化从最后一行的 `status` 判断 Worker 结果。`watch --latest -C . --agent codex` 可在当前项目唯一匹配时使用。
+
+前台执行 `start`、`fork` 或 `resume` 时，可加 `--heartbeat-sec 600`。Worker 即使保持安静，BatonRun 也会定期在 stderr 写一行 JSON，包含任务、轮次、阶段说明、已完成工具数和剩余时间。stdout 可单独接收最终结果。心跳沿用 Worker 实际输出的静默计时。
+
+`progress`、`tasks/list`、`show/inspect` 和 `status` 的 `--timings` 把耗时单独写到 stderr。`--json --include-timings` 在主结果内返回 `timings_ms`，查询失败的 JSON 也带计时。`list --json` 返回数组，加内联计时后返回含 `tasks` 数组和 `timings_ms` 的对象。
 
 同一个任务的每次 `resume` 沿用已登记的原生会话。Leader 读取 worker 的结果和 diff，运行项目的验收命令，再把失败用例或下一步要求作为下一轮 prompt 发回。worker 的 `ok` 表示这轮调用成功。Leader 按约定标准验收，涉及方案取舍时汇总依据，交由用户决定。`batonrun status <任务号> done --require-check` 会原子核对最近一轮是通过的独立 `check`，也可以写成 `status <任务号> --set done --require-check`。之后只要又派了一轮 worker，就要重新检查才能用此选项结单。纯文档审阅等手工验收可以用 `status <任务号> done --note "验收依据"`。
 
-**静默和宽限。** Codex 深度推理时可能连续 3–5 分钟没有输出，单条测试命令也可能安静数分钟。可以用 `--tool-idle-timeout 480 --reasoning-idle-timeout 600` 分别设置工具运行中、没有已报告工具时的阈值。任一阶段未指定则沿用 `--idle-timeout`，显式传 0 可单独关闭。普通 `check` 属于工具执行。派工时加 `--grace-on-active 300`，最近 30 秒有工具完成且仍有工具在跑时，会在总时限的最后 120 秒自动宽限一次；若在截止时才满足近期完成条件，也可取得这一次宽限；`progress` 的 `grace_applied` 和本轮警告会记录结果。超过静默阈值仍会退出。超时原因分别为 `total`、`idle`、`tool_idle`、`reasoning_idle`。
+### 静默和宽限
 
-**错误与恢复。** Codex 主动重连后，如果正常退出、收到 `turn.completed` 和最终答复，重连记录进入 warnings。缺失完成信号、未恢复的重连、原生失败或冲突的会话 ID 会保留失败状态。查看 `progress`、`show --turn N --diff` 和原始日志，确认已执行到哪一步，再用 `resume <任务号>` 发送剩余要求。超时和中断前的文件改动可能已经生效。缺少已验证会话 ID 时，需根据证据另开任务。
+总时限覆盖锁等待和执行。预计耗时 45–55 分钟的派工可预留 `--timeout 4200 --tool-idle-timeout 900 --reasoning-idle-timeout 0`。工具命令重定向输出后可能安静数分钟。阶段阈值未指定时沿用 `--idle-timeout`，显式传 0 可关闭该阶段的限制。普通 `check` 属于工具执行。超时结果的 `timeout_reason` 会标明 `total`、`idle`、`tool_idle` 或 `reasoning_idle`。
+
+- `--grace-on-active 300` 允许一次 300 秒总时限宽限。最近 30 秒内有工具结束，且最新一次结束没有报告失败时，到期可获宽限。如果另一个工具正在运行，可以在截止前 120 秒内提前获得。
+- `--grace-on-active 300 --max-grace 1200` 允许分次使用至多 1200 秒自动宽限。每次都要有一项新的、带标识的工具报告成功，最近一次完成距今至多 30 秒。提前触发的窗口取 120 秒与单次额度一半中的较小值。最后一次按剩余额度截短。`progress` 的 `grace_used_sec` 和 `max_grace_sec` 显示自动预算，手工 `extend --add` 单独计入 `extended_sec`。静默时限独立生效。
+- 每 600 秒巡检时，可在 `remaining_sec < 900` 且确有剩余工作时，由 Leader 对固定的任务号和轮次执行 `extend`。如需调整工具静默时限，可同一条命令加 `--tool-idle-timeout 900`。持续静默的一条长测试可能没有新的成功事件。
+
+### 错误与恢复
+
+Codex 自行重连并正常结束、返回最终答复时，重连记录进入 warnings。失败的首次 `start/fork` 在命令结果及 `show` 中给出 `recovery`。`kind` 标明可辨认的网络故障或派工前错误，`work_observed` 反映已记录的工具、回复及文件证据。网络断开时，即使工具和 Git 改动计数都为零，也可能已写入被忽略的文件，或已将请求送达上游。
+
+先检查日志和工作目录。有已验证的工作会话时，`next_action=inspect_then_resume`，用 `resume <原任务号>` 交代剩余工作。缺少工作会话时，活动任务在首次派工收尾时自动标为 `failed`。确认需要重派后，可另开任务并为 `--task-id-file` 选择新的回执路径。已结束的重复任务可用 `batonrun status <旧任务号> archived --note "已重派至新任务号"` 记录去向。`status` 只更新任务记录。历史失败轮已有后续轮次时，恢复提示会指向后续记录。
 
 `usage` 保留供应商原始字段，`usage_context` 标出来源与可确认的统计范围。`provider_unspecified` 表示无法据此计算本轮增量或费用。
 

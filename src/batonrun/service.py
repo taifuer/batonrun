@@ -39,6 +39,7 @@ from batonrun.models import (
     SessionInfo,
     SessionTranscript,
     TaskRecord,
+    TurnInfo,
     TurnRecord,
     display_text,
 )
@@ -63,6 +64,73 @@ class PhaseLimits:
     tool: float | None = None
     reasoning: float | None = None
     grace: float = 0
+    max_grace: float | None = None
+    heartbeat: float = 0
+
+    def deadline(self, timeout: float, lock_wait: float | None, idle: float) -> float | None:
+        for value in (timeout, lock_wait, idle, self.tool, self.reasoning, self.grace, self.max_grace, self.heartbeat):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError("Timeouts must be nonnegative and finite.")
+        if self.max_grace is not None and not (self.grace > 0 and self.max_grace > 0 and timeout > 0):
+            raise ValueError("--max-grace requires positive --grace-on-active, --max-grace and --timeout.")
+        if not math.isfinite(timeout + (self.grace if self.max_grace is None else self.max_grace)):
+            raise ValueError("The total timeout plus the automatic grace budget must be finite.")
+        return time.monotonic() + timeout if timeout else None
+
+
+def _transport_error(diagnostic: str) -> str | None:
+    for line in diagnostic.lower().splitlines():
+        if any(word in line for word in ("reconnecting...", "unauthorized", "forbidden", "permission denied",
+                                         "quota", "rate limit", "401 ", "403 ", "429 ")):
+            continue
+        for marker in ("workspace routing discovery failed", "error sending request", "connection reset by peer",
+                       "temporary failure in name resolution", "tls handshake timeout", "connection refused"):
+            if marker in line:
+                return marker
+    return None
+
+
+def recovery_advice(task: TaskRecord, turn: TurnRecord) -> dict[str, Any] | None:
+    if turn.action not in ("start", "fork") or turn.status not in ("error", "interrupted", "timeout"):
+        return None
+    before_dispatch = turn.evidence_status == "not_started" and turn.summary.startswith("Before worker dispatch:")
+    transport = any(_transport_error(error) for error in turn.errors)
+    if before_dispatch:
+        kind = "before_dispatch"
+    elif transport and turn.status == "error":
+        kind = "transport_error"
+    else:
+        kind = turn.status
+    fields = progress_fields(turn)
+    observed = bool(turn.changed_files or turn.reply_path() or fields.get("tools_completed")
+                    or fields.get("recent_activities") or fields.get("last_agent_message"))
+    if not observed and not before_dispatch and "recent_activities" not in fields:
+        observed = None
+    if task.turns_count > turn.turn_number:
+        action, hint = "inspect_later_turns", f"Inspect the subsequent turns with batonrun show {task.task_id}."
+    elif turn.session_id_after and turn.session_id_after == task.active_session_id:
+        reopen = " --reopen" if task.status == "archived" else ""
+        action = "inspect_then_resume"
+        hint = f"Inspect the logs and workdir, then continue with batonrun resume {task.task_id}{reopen} -m <prompt>."
+    else:
+        action = "inspect_then_redispatch"
+        hint = (f"No verified worker session is available. Inspect this turn and its workdir. "
+                f"If a new dispatch is appropriate, run {turn.action} again "
+                "with a fresh receipt path if using --task-id-file.")
+    if kind == "transport_error" and not observed:
+        hint = "Request delivery is unknown. " + hint
+    dispatch = "attempted" if turn.command or fields.get("events_seen") else "unknown"
+    if before_dispatch:
+        dispatch = "not_started"
+    return dict(kind=kind, dispatch=dispatch, work_observed=observed, next_action=action, hint=hint)
+
+
+def turn_details(task: TaskRecord, turn: TurnRecord) -> dict[str, Any]:
+    data = turn.to_dict()
+    advice = recovery_advice(task, turn)
+    if advice:
+        data["recovery"] = advice
+    return data
 
 
 @dataclass
@@ -74,7 +142,7 @@ class ExecutionReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "task": self.task.to_dict(),
-            "turn": self.turn.to_dict(),
+            "turn": turn_details(self.task, self.turn),
             "evidence": self.evidence.to_dict(),
         }
 
@@ -183,13 +251,6 @@ class BatonrunService:
             f"Session '{session_id}' not found in any supported CLI session store "
             "(codex, agy, claude, opencode)."
         )
-
-    @staticmethod
-    def _deadline(timeout: float, lock_wait: float | None, *limits: float | None) -> float | None:
-        for value in (timeout, lock_wait, *limits):
-            if value is not None and (not math.isfinite(value) or value < 0):
-                raise ValueError("Timeouts must be nonnegative and finite.")
-        return time.monotonic() + timeout if timeout else None
 
     @staticmethod
     def _remaining(deadline: float | None) -> float:
@@ -426,7 +487,8 @@ class BatonrunService:
                 self.store.record_model_settings(turn, parser.parsed.model_settings)
 
         try:
-            with TurnControl(turn, deadline, parser, grace=phases.grace, on_publish=publish_model) as control:
+            with TurnControl(turn, deadline, parser, grace=phases.grace, max_grace=phases.max_grace,
+                             heartbeat_sec=phases.heartbeat, on_publish=publish_model) as control:
                 result = run_process(turn.command, cwd=workdir, stdin_text=stdin_text,
                                      stdout_log=Path(turn.stdout_log), stderr_log=Path(turn.stderr_log),
                                      timeout_sec=self._remaining(deadline), idle_timeout_sec=idle_timeout_sec,
@@ -470,6 +532,14 @@ class BatonrunService:
             if parser.final_reply_seen and parsed.final_message:
                 turn.summary += f"\nFinal reply:\n{parsed.final_message}"
         else:
+            # A broken native stream can leave only our generic EOF error in stdout
+            # while the provider writes its actual routing diagnostic to stderr.
+            if (result.exit_code and turn.errors and not parser.final_reply_seen
+                    and all(e.startswith("Codex stream ended") or e.startswith("Fork did not return")
+                            or e.startswith("Reconnecting...") for e in turn.errors)):
+                diagnostic = _transport_error(result.stderr[-8192:])
+                if diagnostic:
+                    turn.errors.insert(0, f"Worker transport error: {diagnostic}")
             if result.exit_code and not turn.errors:
                 tail = "\n".join(result.stderr.strip().splitlines()[-8:])
                 turn.errors.append(f"CLI exited with code {result.exit_code}" + (f": {tail}" if tail else ""))
@@ -506,11 +576,14 @@ class BatonrunService:
         tool_idle_timeout_sec: float | None = None,
         reasoning_idle_timeout_sec: float | None = None,
         grace_on_active_sec: float = 0,
+        max_grace_sec: float | None = None,
+        heartbeat_sec: float = 0,
         stream_stderr: bool = False,
         task_id_file: Path | None = None,
     ) -> ExecutionReport:
-        phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec)
-        deadline = self._deadline(timeout_sec, lock_wait_sec, idle_timeout_sec, phases.tool, phases.reasoning, phases.grace)
+        phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec,
+                             max_grace_sec, heartbeat_sec)
+        deadline = phases.deadline(timeout_sec, lock_wait_sec, idle_timeout_sec)
         adapter = get_adapter(agent)
         adapter.validate_permission(permission)
         proj_path = Path(project_dir).expanduser().resolve()
@@ -551,6 +624,8 @@ class BatonrunService:
         tool_idle_timeout_sec: float | None = None,
         reasoning_idle_timeout_sec: float | None = None,
         grace_on_active_sec: float = 0,
+        max_grace_sec: float | None = None,
+        heartbeat_sec: float = 0,
         stream_stderr: bool = False,
         strict_native_fork: bool = False,
         seed_max_chars: int | None = None,
@@ -558,8 +633,9 @@ class BatonrunService:
         auto_seed: bool = False,
         task_id_file: Path | None = None,
     ) -> ExecutionReport:
-        phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec)
-        deadline = self._deadline(timeout_sec, lock_wait_sec, idle_timeout_sec, phases.tool, phases.reasoning, phases.grace)
+        phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec,
+                             max_grace_sec, heartbeat_sec)
+        deadline = phases.deadline(timeout_sec, lock_wait_sec, idle_timeout_sec)
         adapter = get_adapter(agent)
         adapter.validate_permission(permission)
         proj_path = Path(project_dir).expanduser().resolve()
@@ -698,11 +774,14 @@ class BatonrunService:
         tool_idle_timeout_sec: float | None = None,
         reasoning_idle_timeout_sec: float | None = None,
         grace_on_active_sec: float = 0,
+        max_grace_sec: float | None = None,
+        heartbeat_sec: float = 0,
         reopen: bool = False,
         stream_stderr: bool = False,
     ) -> ExecutionReport:
-        phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec)
-        deadline = self._deadline(timeout_sec, lock_wait_sec, idle_timeout_sec, phases.tool, phases.reasoning, phases.grace)
+        phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec,
+                             max_grace_sec, heartbeat_sec)
+        deadline = phases.deadline(timeout_sec, lock_wait_sec, idle_timeout_sec)
         agent = get_adapter(agent).name if agent else None
         task = self.store.get_task(target)
         requested_sid = None
@@ -793,7 +872,7 @@ class BatonrunService:
         lock_wait_sec: float | None = None, idle_timeout_sec: float = 0, stream_stderr: bool = False,
         tool_idle_timeout_sec: float | None = None,
     ) -> TurnRecord:
-        deadline = self._deadline(timeout_sec, lock_wait_sec, idle_timeout_sec, tool_idle_timeout_sec)
+        deadline = PhaseLimits(tool=tool_idle_timeout_sec).deadline(timeout_sec, lock_wait_sec, idle_timeout_sec)
         if not command:
             raise ValueError("Check command cannot be empty")
         task = self.store.get_task(task_id)
@@ -838,9 +917,27 @@ class BatonrunService:
                         turn.status = "ok"
                 return turn
 
-    def progress(self, task_id: str) -> dict[str, Any]:
+    def progress(self, task_id: str, number: int | None = None) -> dict[str, Any]:
+        return self._progress(*self.store.current_turn(task_id, number))
+
+    def watch(self, task_id: str, interval: float, number: int | None = None) -> Iterator[dict[str, Any]]:
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("--interval must be positive and finite.")
+        task, turn = self.store.current_turn(task_id, number)
+        next_report = time.monotonic() + interval
+        yield self._progress(task, turn)
+        while turn and turn.status == "running":
+            # Check only turn metadata between reports and follow this turn across a concurrent resume.
+            time.sleep(min(1.0, max(0.0, next_report - time.monotonic())))
+            task, turn = self.store.current_turn(task.task_id, turn.turn_number)
+            now = time.monotonic()
+            if turn.status != "running" or now >= next_report:
+                next_report = now + interval
+                yield self._progress(task, turn)
+
+    @staticmethod
+    def _progress(task: TaskRecord, turn: TurnInfo | None) -> dict[str, Any]:
         from batonrun.adapters.base import read_progress
-        task, turn = self.store.current_turn(task_id)
         elapsed = turn.duration_sec if turn else 0.0
         if turn and turn.status == "running":
             started = datetime.fromisoformat(turn.created_at.replace("Z", "+00:00")).timestamp()
@@ -853,11 +950,16 @@ class BatonrunService:
                                         turn.stderr_log if turn else None))
             if not turn or turn.status != "running":
                 fields["current_tool"] = None
-        elif not fields["last_activity"] and turn.stderr_log:
-            stderr = read_progress("check", None, turn.stderr_log)
-            if stderr["last_activity"]:
-                fields["last_activity"] = stderr["last_activity"]
-                fields["last_activity_at"] = stderr["last_activity_at"]
+        else:
+            if "last_agent_message" not in fields:
+                replay = read_progress(turn.agent, turn.stdout_log)
+                for key in ("last_agent_message", "last_agent_message_at", "recent_activities"):
+                    fields[key] = replay[key]
+            if not fields["last_activity"] and turn.stderr_log:
+                stderr = read_progress("check", None, turn.stderr_log)
+                if stderr["last_activity"]:
+                    fields["last_activity"] = stderr["last_activity"]
+                    fields["last_activity_at"] = stderr["last_activity_at"]
         fields["last_activity"] = activity_preview(fields["last_activity"])
         return {
             "task_id": task.task_id, "task_status": task.status, "active_session_id": task.active_session_id,

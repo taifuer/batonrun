@@ -263,6 +263,8 @@ def run_process(
                             control.close_deadline()
                         _terminate_process_group(proc)
                         drain_deadline = time.monotonic() + 0.5
+                    elif control:
+                        control.heartbeat(now)
                 if drain_deadline is not None and now >= drain_deadline:
                     break
                 wait_until = drain_deadline or min(total_deadline or float("inf"), idle_deadline)

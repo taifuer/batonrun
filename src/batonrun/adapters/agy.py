@@ -204,6 +204,7 @@ class AgyOutput(OutputParser):
             self.report_model("agy.init", data.get("model"), data.get("effort") or data.get("reasoning_effort"))
         if kind == "result":
             self._saw_result = True
+            self._pending_message = ""
             status = str(data.get("status") or "").upper()
             # SUCCESS can explicitly record an empty reply following a tool denial.
             self._explicit_response = status == "SUCCESS" and "response" in data
@@ -223,7 +224,7 @@ class AgyOutput(OutputParser):
                 self._text = StringIO()
             self.final_reply_seen = bool(self.parsed.final_message) and status in ("", "SUCCESS")
             if self.parsed.final_message:
-                self.message(self.parsed.final_message)
+                self.message(self.parsed.final_message, intermediate=False)
             if isinstance(data.get("usage"), dict):
                 self.parsed.usage = data["usage"]
             error = data.get("error") or event.get("error")
@@ -242,16 +243,21 @@ class AgyOutput(OutputParser):
                         or data.get("content") or data.get("message"))
                 if isinstance(text, str):
                     self._text.write(text)
-                    self.message(text, delta=True)
+                    if (data.get("role", "assistant") == "assistant" and "tool_info" not in data
+                            and (kind != "step_update" or data.get("step_type") == "agent_response")):
+                        self.message(text, delta="text_delta" in data or "delta" in data, key=data.get("step_index"))
         tool = data.get("tool_info")
+        denied = bool(data.get("permission_denied")) or any(
+            word in str(data.get("status")).lower() for word in ("denied", "rejected"))
         if isinstance(tool, dict):
             name = str(tool.get("name") or data.get("tool_name") or "agy tool")
-            terminal = data.get("state") in ("DONE", "ERROR", "CANCELED")
-            self.tool(data.get("step_index"), name, finished=terminal or bool(tool.get("error")))
+            state = data.get("state")
+            terminal = state in ("DONE", "ERROR", "FAILED", "CANCELED", "CANCELLED")
+            self.tool(data.get("step_index"), name, finished=terminal or bool(tool.get("error")) or denied,
+                      success=state == "DONE" and not tool.get("error") and not denied, new_start=False)
         if isinstance(tool, dict) and tool.get("error"):
             self.parsed.warnings.append(f"{tool.get('name') or 'agy tool'}: {tool['error']}")
-        elif (data.get("permission_denied")
-              or any(word in str(data.get("status")).lower() for word in ("denied", "rejected"))):
+        elif denied:
             self.parsed.warnings.append(f"Tool permission denied: {data.get('name') or data.get('tool') or kind}")
 
     def finish_reply(self, stderr: str, stderr_log: Path | None, last_message_file: Path | None) -> None:

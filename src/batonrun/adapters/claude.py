@@ -42,27 +42,35 @@ class ClaudeOutput(OutputParser):
             if not isinstance(msg, dict):
                 return
             content = msg.get("content")
+            top_level = not event.get("parent_tool_use_id")
+            public = kind == "assistant" and top_level and msg.get("model") != "<synthetic>"
             if kind == "assistant":
-                if not event.get("parent_tool_use_id") and msg.get("model") != "<synthetic>":
+                if public:
                     self.report_model("claude.assistant.message", msg.get("model"), msg.get("effort"))
                 text = _extract_claude_content(content)
                 if text:
                     self._assistant_text = text
-                    self.message(text)
+                    if public and isinstance(content, str):
+                        self.message(text)
             if isinstance(content, list):
                 for block in content:
                     if not isinstance(block, dict):
                         continue
-                    if block.get("type") == "tool_use":
-                        self.tool(block.get("id"), str(block.get("name") or "tool"), finished=False)
+                    if public and block.get("type") == "text" and isinstance(block.get("text"), str):
+                        self.message(block["text"])
+                    elif block.get("type") == "tool_use":
+                        self.tool(block.get("id"), str(block.get("name") or "tool"), finished=False, confirm_message=top_level)
                     elif block.get("type") == "tool_result":
-                        self.tool(block.get("tool_use_id"), "tool", finished=True)
+                        name = block.get("name")
+                        self.tool(block.get("tool_use_id"), name if isinstance(name, str) else None,
+                                  finished=True, success=not block.get("is_error"), confirm_message=top_level)
         elif kind == "result" or (not kind and "result" in event):
+            self._pending_message = ""
             reply = event.get("result")
             if isinstance(reply, str) and reply.strip():
                 self.parsed.final_message = reply.strip()
                 self.final_reply_seen = True
-                self.message(reply)
+                self.message(reply, intermediate=False)
             if event.get("is_error"):
                 self.parsed.errors.append(str(reply or event.get("error") or "claude returned is_error=true"))
             if isinstance(event.get("usage"), dict):

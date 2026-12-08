@@ -29,7 +29,7 @@ batonrun show t_00000001 --diff
 batonrun check t_00000001 -- python3 -m unittest -q test_timer
 ```
 
-需要取舍时，Leader 提交检查结果、各 Worker 的意见和理由。确认采用后，执行 `batonrun status t_00000001 done --require-check`，该选项会核实这个任务最近一轮是通过的独立检查。长任务进度、错误恢复、模型与推理强度见[使用手册](docs/cli-guide.md)。
+需要取舍时，Leader 提交检查结果、各 Worker 的意见和理由。确认采用后，执行 `batonrun status t_00000001 done --require-check`，该选项会核实这个任务最近一轮是通过的独立检查。长任务可在另一个终端用 `batonrun watch t_00000001` 查看阶段进展和本轮结果。定时汇报、错误恢复和模型选择见[使用手册](docs/cli-guide.md)。
 
 ## 本地数据与隐私
 

@@ -211,6 +211,13 @@ class CodexOutput(OutputParser):
             self.report_model("codex.turn.started", event.get("model"), event.get("reasoning_effort") or event.get("effort"))
             self.completed = self.final_reply_seen = False
             self.parsed.final_message = ""
+            self.last_agent_message = self.last_agent_message_at = None
+            self._pending_message = ""
+            self._active_tools.clear()
+            self._finished_tools.clear()
+            self.recent_activities.clear()
+            self.last_tool_completed_at = self.last_tool_success = None
+            self.last_activity = ""
         elif kind == "thread.started":
             sid = event.get("thread_id") or event.get("session_id")
             if isinstance(sid, str) and sid.strip():
@@ -221,9 +228,13 @@ class CodexOutput(OutputParser):
                 return
             item_type = item.get("type")
             if item_type in ("agent_message", "message"):
+                phase = item.get("phase")
+                if item.get("role", "assistant") != "assistant" or phase not in (None, "commentary", "final_answer"):
+                    return
                 text = item.get("text") or _extract_codex_text(item.get("content"))
                 if isinstance(text, str) and text.strip():
-                    self.message(text)
+                    if item_type == "agent_message" or item.get("role") == "assistant":
+                        self.message(text, intermediate=None if phase is None else phase == "commentary")
                     if kind == "item.completed" and item.get("phase") in (None, "final_answer"):
                         self.parsed.final_message = text.strip()
                     if kind == "item.completed" and item.get("phase") == "final_answer":
@@ -231,7 +242,18 @@ class CodexOutput(OutputParser):
             elif item_type in ("command_execution", "file_change", "mcp_tool_call", "web_search",
                                "collab_tool_call", "dynamic_tool_call"):
                 name = item.get("command") or item.get("tool") or item_type
-                self.tool(item.get("id"), str(name), finished=kind == "item.completed")
+                status, code = item.get("status"), item.get("exit_code")
+                success = None
+                result = item.get("result")
+                if (item.get("error") or (isinstance(result, dict) and result.get("isError"))
+                        or status in ("failed", "error", "declined", "cancelled", "canceled")):
+                    success = False
+                elif isinstance(code, int):
+                    success = code == 0
+                elif status in ("completed", "success", "succeeded"):
+                    success = True
+                self.tool(item.get("id"), str(name), finished=kind == "item.completed", success=success,
+                          new_start=kind == "item.started")
         elif kind == "turn.completed":
             self.completed = True
             if isinstance(event.get("usage"), dict):

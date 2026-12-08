@@ -45,9 +45,9 @@ def iter_json_lines(text: str) -> Iterator[dict[str, Any]]:
             yield obj
 
 
-def activity_preview(text: str) -> str:
+def activity_preview(text: str, limit: int = 160) -> str:
     line = " ".join(text.split())
-    return line if len(line) <= 160 else line[:159] + "…"
+    return line if len(line) <= limit else line[:limit - 1] + "…"
 
 
 def jsonl_history_size(path: Path | None, budget: int, count_turns: Callable[[Iterator[dict]], int]) -> tuple[int, int]:
@@ -67,11 +67,19 @@ class OutputParser:
     def __init__(self) -> None:
         self.parsed = ParsedOutput()
         self.last_activity = ""
+        self.last_agent_message: str | None = None
+        self.last_agent_message_at: str | None = None
+        self._pending_message = ""
+        self._pending_at: str | None = None
+        self._message_key: object = None
+        self.truncated_stream = False
+        self.recent_activities: deque[str] = deque(maxlen=3)
         self.final_reply_seen = False
         self.tools_completed = 0
-        self._active_tools: dict[str, tuple[str, float]] = {}
+        self._active_tools: dict[object, tuple[str | None, float | None]] = {}
         self._finished_tools: set[str] = set()
         self.last_tool_completed_at: float | None = None
+        self.last_tool_success: bool | None = None
         self.reconnect_count = 0
         self._showing_message = False
 
@@ -88,35 +96,89 @@ class OutputParser:
 
     @property
     def current_tool(self) -> str | None:
-        return next(reversed(self._active_tools.values()), (None, None))[0]
+        active = next(reversed(self._active_tools.values()), None)
+        return (active[0] or "tool") if active else None
 
     @property
     def current_tool_started_at(self) -> float | None:
         return next(reversed(self._active_tools.values()), (None, None))[1]
 
-    def tool(self, tool_id: object, name: str, *, finished: bool) -> None:
-        label = " ".join(name[:400].split())
-        key = str(tool_id if tool_id is not None else label)
-        self._showing_message = False
+    def _anonymous_tool_key(self, label: str | None, finished: bool, new_start: bool) -> object:
+        if new_start and not finished:
+            return object()
+        anonymous = [k for k in self._active_tools if not isinstance(k, str)]
+        matches = [k for k in anonymous if label is None or self._active_tools[k][0] == label]
+        if finished and not matches:
+            matches = [k for k in anonymous if self._active_tools[k][0] is None]
+        if not matches:
+            return object()
+        if finished and len(matches) > 1:
+            # Preserve the remaining count, and only the label these possible matches share.
+            labels = {self._active_tools[k][0] for k in matches}
+            known = labels.pop() if len(labels) == 1 else None
+            for key in matches:
+                self._active_tools[key] = (known, None)
+        return matches[0]
+
+    def tool(self, tool_id: object, name: str | None, *, finished: bool, success: bool | None = None,
+             new_start: bool = True, confirm_message: bool = True) -> None:
+        label = " ".join((name or "tool")[:400].split()) or "tool"
+        if tool_id is None:
+            key = self._anonymous_tool_key(label if name else None, finished, new_start)
+        else:
+            key = str(tool_id)
+            if key in self._finished_tools:
+                return
+        previous = self._active_tools.get(key)
+        # A completion in a clipped log may belong to a tool that started before the window.
+        new_call = previous is None and (not self.truncated_stream or (new_start and not finished))
+        if confirm_message and new_call and self._pending_message.strip():
+            # A new tool after public, unphased text confirms that text was intermediate.
+            self.last_agent_message = activity_preview(self._pending_message, 200)
+            self.last_agent_message_at = self._pending_at
+            self._pending_message = ""
         if finished:
             if tool_id is not None:
-                if key in self._finished_tools:
-                    return
                 self._finished_tools.add(key)
-            previous = self._active_tools.pop(key, None)
+            self._active_tools.pop(key, None)
             self.tools_completed += 1
             self.last_tool_completed_at = time.monotonic()
-            self.last_activity = f"Finished {previous[0] if previous else label}"
+            # An anonymous completion cannot establish a distinct success for renewed grace.
+            self.last_tool_success = None if success and tool_id is None else success
+            verb = "Failed" if success is False else "Finished"
+            self.last_activity = f"{verb} {previous[0] if previous and previous[0] else label}"
         else:
-            self._finished_tools.discard(key)
-            previous = self._active_tools.get(key)
             self._active_tools[key] = (label, previous[1] if previous else time.time())
             self.last_activity = f"Running {label}"
+        self._showing_message = False
+        if finished or previous is None or previous[0] != label:
+            self.recent_activities.append(activity_preview(self.last_activity))
 
-    def message(self, text: str, *, delta: bool = False) -> None:
+    def message(self, text: str, *, delta: bool = False, key: object = None, intermediate: bool | None = None) -> None:
+        delta = delta and self._message_key == key
+        self._message_key = key
         preview = self.last_activity + text[-400:] if delta and self._showing_message else text[-400:]
         self.last_activity = preview[-400:]
         self._showing_message = True
+        if intermediate is False:
+            self._pending_message = ""
+            return
+        # Bound fragmented messages independently of tool output and the terminal reply.
+        prefix = self._pending_message if delta else ""
+        if len(prefix) <= 200:
+            self._pending_message = " ".join((prefix + text).split())[:201]
+            if text[-1:].isspace() and len(self._pending_message) < 201:
+                self._pending_message += " "
+        self._pending_at = datetime.now(timezone.utc).isoformat()
+        if intermediate and self._pending_message.strip():
+            self.last_agent_message = activity_preview(self._pending_message, 200)
+            self.last_agent_message_at = self._pending_at
+
+    def progress_messages(self, *, replay: bool = False) -> dict[str, Any]:
+        # A log replay time is not the time at which the worker spoke.
+        return dict(last_agent_message=self.last_agent_message,
+                    last_agent_message_at=None if replay else self.last_agent_message_at,
+                    recent_activities=list(self.recent_activities))
 
     def feed(self, line: str) -> None:
         for event in iter_json_lines(line):
@@ -183,6 +245,7 @@ def read_progress(agent: str, stdout_log: str | Path | None, stderr_log: str | P
     latest = max(stdout_time, stderr_time)
     timestamp = datetime.fromtimestamp(latest, timezone.utc).isoformat() if latest else None
     progress: dict[str, Any] = dict(last_activity="", last_activity_at=timestamp, current_tool=None,
+                                     last_agent_message=None, last_agent_message_at=None, recent_activities=[],
                                      tools_completed=0, events_seen=0, reconnect_count=0, truncated=clipped or stderr_clipped)
     stderr_last = next((line[-400:] for line in reversed(errors) if line.strip()), "")
     if not structured:
@@ -191,13 +254,14 @@ def read_progress(agent: str, stdout_log: str | Path | None, stderr_log: str | P
         progress["last_activity"] = activity_preview(last)
         return progress
     parser = get_adapter(agent).output_parser()
+    parser.truncated_stream = clipped
     for line in lines:
         parser.feed(line)
     for line in errors:
         parser.stderr_line(line)
     progress.update(last_activity=activity_preview(parser.last_activity.strip() or stderr_last), current_tool=parser.current_tool,
                     tools_completed=parser.tools_completed, events_seen=parser.parsed.event_count,
-                    reconnect_count=parser.reconnect_count)
+                    reconnect_count=parser.reconnect_count, **parser.progress_messages(replay=True))
     return progress
 
 

@@ -407,7 +407,7 @@ class StateStore:
         with self._connect() as conn:
             return self._task(conn, task_id)
 
-    def current_turn(self, target: str) -> tuple[TaskRecord, TurnInfo | None]:
+    def current_turn(self, target: str, number: int | None = None) -> tuple[TaskRecord, TurnInfo | None]:
         with self._connect() as conn:
             task = self._task(conn, target)
             if task is None:
@@ -415,8 +415,10 @@ class StateStore:
             row = conn.execute("""SELECT task_id, turn_number, agent, CASE WHEN agent='agy' AND status='ok'
                 AND evidence_status='unknown' AND trim(summary)='' THEN 'no_reply' ELSE status END AS status,
                 stdout_log, stderr_log, created_at, duration_sec, evidence_status, timeout_reason, model_json FROM turns
-                WHERE task_id=? AND turn_number=?""", (task.task_id, task.turns_count)).fetchone()
+                WHERE task_id=? AND turn_number=?""", (task.task_id, task.turns_count if number is None else number)).fetchone()
             if row is None:
+                if number is not None:
+                    raise ValueError(f"Turn {number} does not exist for task {task.task_id}.")
                 return task, None
             fields = dict(row)
             fields["model_settings"] = ModelSettings(**json.loads(fields.pop("model_json")))
