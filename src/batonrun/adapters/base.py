@@ -50,6 +50,25 @@ def activity_preview(text: str, limit: int = 160) -> str:
     return line if len(line) <= limit else line[:limit - 1] + "…"
 
 
+# Only native tool identifiers are classified. Shell contents and MCP arguments are payloads.
+_TOOL_GROUPS = {
+    "shell": ("bash", "shell", "command_execution", "run_command", "exec_command", "run_terminal_cmd"),
+    "file_change": ("file_change", "apply_patch", "edit", "multiedit", "write", "write_to_file",
+                    "replace_file_content", "multi_replace_file_content", "notebookedit", "patch"),
+    "file_read": ("read", "read_file", "view_file", "view_file_outline", "list_dir", "list", "glob",
+                  "grep", "grep_search", "find_by_name", "codesearch"),
+    "web_search": ("web_search", "websearch", "webfetch", "search_web", "read_url_content"),
+    "mcp": ("mcp_tool_call",),
+}
+TOOL_CATEGORIES = frozenset((*_TOOL_GROUPS, "other"))
+_TOOL_CATEGORY = {name: group for group, names in _TOOL_GROUPS.items() for name in names}
+
+
+def _tool_category(name: str | None) -> str:
+    native = (name or "").lower()
+    return "mcp" if native.startswith("mcp__") else _TOOL_CATEGORY.get(native, "other")
+
+
 def jsonl_history_size(path: Path | None, budget: int, count_turns: Callable[[Iterator[dict]], int]) -> tuple[int, int]:
     if path is None:
         return 0, 0
@@ -70,13 +89,17 @@ class OutputParser:
         self.last_agent_message: str | None = None
         self.last_agent_message_at: str | None = None
         self._pending_message = ""
+        self._pending_truncated = False
         self._pending_at: str | None = None
         self._message_key: object = None
+        self._pending_published = False
+        self.recent_agent_messages: deque[dict[str, Any]] = deque(maxlen=3)
         self.truncated_stream = False
         self.recent_activities: deque[str] = deque(maxlen=3)
         self.final_reply_seen = False
         self.tools_completed = 0
-        self._active_tools: dict[object, tuple[str | None, float | None]] = {}
+        self.tool_counts_by_type: dict[str, int] = {}
+        self._active_tools: dict[object, tuple[str | None, float | None, str]] = {}
         self._finished_tools: set[str] = set()
         self.last_tool_completed_at: float | None = None
         self.last_tool_success: bool | None = None
@@ -116,12 +139,14 @@ class OutputParser:
             # Preserve the remaining count, and only the label these possible matches share.
             labels = {self._active_tools[k][0] for k in matches}
             known = labels.pop() if len(labels) == 1 else None
+            categories = {self._active_tools[k][2] for k in matches}
+            category = categories.pop() if len(categories) == 1 else "other"
             for key in matches:
-                self._active_tools[key] = (known, None)
+                self._active_tools[key] = (known, None, category)
         return matches[0]
 
     def tool(self, tool_id: object, name: str | None, *, finished: bool, success: bool | None = None,
-             new_start: bool = True, confirm_message: bool = True) -> None:
+             new_start: bool = True, confirm_message: bool = True, native_type: str | None = None) -> None:
         label = " ".join((name or "tool")[:400].split()) or "tool"
         if tool_id is None:
             key = self._anonymous_tool_key(label if name else None, finished, new_start)
@@ -130,31 +155,49 @@ class OutputParser:
             if key in self._finished_tools:
                 return
         previous = self._active_tools.get(key)
+        category = _tool_category(native_type or name)
+        if previous and category == "other":
+            category = previous[2]
         # A completion in a clipped log may belong to a tool that started before the window.
         new_call = previous is None and (not self.truncated_stream or (new_start and not finished))
         if confirm_message and new_call and self._pending_message.strip():
             # A new tool after public, unphased text confirms that text was intermediate.
-            self.last_agent_message = activity_preview(self._pending_message, 200)
-            self.last_agent_message_at = self._pending_at
+            if not self._pending_published:
+                self._publish_message()
             self._pending_message = ""
         if finished:
             if tool_id is not None:
                 self._finished_tools.add(key)
             self._active_tools.pop(key, None)
             self.tools_completed += 1
+            self.tool_counts_by_type[category] = self.tool_counts_by_type.get(category, 0) + 1
             self.last_tool_completed_at = time.monotonic()
             # An anonymous completion cannot establish a distinct success for renewed grace.
             self.last_tool_success = None if success and tool_id is None else success
             verb = "Failed" if success is False else "Finished"
             self.last_activity = f"{verb} {previous[0] if previous and previous[0] else label}"
         else:
-            self._active_tools[key] = (label, previous[1] if previous else time.time())
+            self._active_tools[key] = (label, previous[1] if previous else time.time(), category)
             self.last_activity = f"Running {label}"
         self._showing_message = False
         if finished or previous is None or previous[0] != label:
             self.recent_activities.append(activity_preview(self.last_activity))
 
+    def _publish_message(self) -> None:
+        text = self._pending_message.strip()
+        self.last_agent_message = activity_preview(text, 200)
+        self.last_agent_message_at = self._pending_at
+        entry = dict(text=text[:399] + "…" if self._pending_truncated else text,
+                     truncated=self._pending_truncated, at=self._pending_at)
+        if self._pending_published:
+            self.recent_agent_messages[-1] = entry
+        else:
+            self.recent_agent_messages.append(entry)
+        self._pending_published = True
+
     def message(self, text: str, *, delta: bool = False, key: object = None, intermediate: bool | None = None) -> None:
+        if not self._pending_message or self._message_key != key or (not delta and key is None):
+            self._pending_published = False
         delta = delta and self._message_key == key
         self._message_key = key
         preview = self.last_activity + text[-400:] if delta and self._showing_message else text[-400:]
@@ -165,19 +208,22 @@ class OutputParser:
             return
         # Bound fragmented messages independently of tool output and the terminal reply.
         prefix = self._pending_message if delta else ""
-        if len(prefix) <= 200:
-            self._pending_message = " ".join((prefix + text).split())[:201]
-            if text[-1:].isspace() and len(self._pending_message) < 201:
+        if not prefix or not self._pending_truncated:
+            normalized = " ".join((prefix + text).split())
+            self._pending_truncated = len(normalized) > 400
+            self._pending_message = normalized[:400]
+            if text[-1:].isspace() and not self._pending_truncated:
                 self._pending_message += " "
         self._pending_at = datetime.now(timezone.utc).isoformat()
         if intermediate and self._pending_message.strip():
-            self.last_agent_message = activity_preview(self._pending_message, 200)
-            self.last_agent_message_at = self._pending_at
+            self._publish_message()
 
     def progress_messages(self, *, replay: bool = False) -> dict[str, Any]:
         # A log replay time is not the time at which the worker spoke.
         return dict(last_agent_message=self.last_agent_message,
                     last_agent_message_at=None if replay else self.last_agent_message_at,
+                    recent_agent_messages=[dict(m, at=None if replay else m["at"]) for m in self.recent_agent_messages],
+                    tool_counts_by_type=dict(self.tool_counts_by_type), tool_counts_partial=self.truncated_stream,
                     recent_activities=list(self.recent_activities))
 
     def feed(self, line: str) -> None:
@@ -231,7 +277,7 @@ def _log_window(path: str | Path | None, limit: int, *, complete_lines: bool = T
             if start:
                 data = data.partition(b"\n")[2] if complete_lines else data[1:]
     except FileNotFoundError:
-        return [], 0.0, False
+        return [], 0.0, True
     return data.decode("utf-8", "replace").split("\n"), stat.st_mtime if stat.st_size else 0.0, bool(start)
 
 
@@ -246,6 +292,7 @@ def read_progress(agent: str, stdout_log: str | Path | None, stderr_log: str | P
     timestamp = datetime.fromtimestamp(latest, timezone.utc).isoformat() if latest else None
     progress: dict[str, Any] = dict(last_activity="", last_activity_at=timestamp, current_tool=None,
                                      last_agent_message=None, last_agent_message_at=None, recent_activities=[],
+                                     recent_agent_messages=[], tool_counts_by_type={}, tool_counts_partial=structured and clipped,
                                      tools_completed=0, events_seen=0, reconnect_count=0, truncated=clipped or stderr_clipped)
     stderr_last = next((line[-400:] for line in reversed(errors) if line.strip()), "")
     if not structured:
@@ -399,6 +446,15 @@ def build_context_seed_prompt(transcript: SessionTranscript | str, new_prompt: s
     )
 
 
+class BinaryNotFoundError(RuntimeError):
+    def __init__(self, agent: str, binary: str, override: str) -> None:
+        lookup = "path" if os.path.sep in binary else "PATH"
+        self.diagnostic = {"kind": "cli_not_found", "agent": agent, "binary": binary,
+                           "lookup": lookup, "override_env": override}
+        super().__init__(f"CLI binary for '{agent}' not found (looked for '{binary}' via {lookup}). "
+                         f"Install it or set {override} to an executable.")
+
+
 class BaseAdapter(ABC):
     cache_home: Path | None = None
     name: str
@@ -432,10 +488,7 @@ class BaseAdapter(ABC):
     def require_binary(self) -> str:
         resolved = self.resolve_binary()
         if not resolved:
-            raise RuntimeError(
-                f"CLI binary for '{self.name}' not found (looked for '{self.configured_binary()}'). "
-                f"Install it or set {self.env_binary_var}."
-            )
+            raise BinaryNotFoundError(self.name, self.configured_binary(), self.env_binary_var)
         return resolved
 
     @abstractmethod

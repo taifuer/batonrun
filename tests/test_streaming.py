@@ -61,6 +61,9 @@ class TestStreaming(unittest.TestCase):
                     parser.feed(json.dumps(event))
                 messages = parser.progress_messages()
                 self.assertEqual(messages["last_agent_message"], "Checking tests")
+                expected_category = "shell" if agent == "codex" else "other"
+                self.assertEqual(messages["tool_counts_by_type"], {expected_category: 1})
+                self.assertEqual([m["text"] for m in messages["recent_agent_messages"]], ["Checking tests"])
                 self.assertIsNotNone(messages["last_agent_message_at"])
                 self.assertEqual(messages["recent_activities"][-1], "Finished verify")
                 self.assertTrue(parser.last_tool_success)
@@ -69,9 +72,27 @@ class TestStreaming(unittest.TestCase):
                 replay = read_progress(agent, path)
                 self.assertEqual(replay["last_agent_message"], "Checking tests")
                 self.assertIsNone(replay["last_agent_message_at"])
+                self.assertEqual(replay["recent_agent_messages"], [{"text": "Checking tests", "truncated": False, "at": None}])
                 # The closing text and terminal event alone cannot establish intermediate progress.
                 path.write_text(json.dumps(rows[-1] if agent != "opencode" else rows[-2]))
                 self.assertIsNone(read_progress(agent, path)["last_agent_message"])
+
+    def test_progress_message_updates_and_native_tool_classification(self):
+        parser = get_adapter("codex").output_parser()
+        for index, text in enumerate(("old", "second", "third", "界" * 401)):
+            for phase, content in (("updated", text[:3]), ("completed", text)):
+                parser.event(dict(type="item." + phase, item=dict(id=index, type="agent_message", phase="commentary", text=content)))
+        parser.event(dict(type="item.completed", item=dict(id="s", type="command_execution", command="apply_patch this", exit_code=0)))
+        for key, name in enumerate(("Read", "Edit", "WebSearch", "mcp__demo__search", "Unknown")):
+            parser.tool(str(key), name, finished=False)
+            parser.tool(str(key), None, finished=True)
+            parser.tool(str(key), name, finished=True)
+        messages = parser.progress_messages()
+        self.assertEqual([m["text"] for m in messages["recent_agent_messages"]], ["second", "third", "界" * 399 + "…"])
+        self.assertTrue(messages["recent_agent_messages"][-1]["truncated"])
+        self.assertEqual(messages["tool_counts_by_type"], dict(shell=1, file_read=1, file_change=1, web_search=1, mcp=1, other=1))
+        self.assertEqual(sum(messages["tool_counts_by_type"].values()), parser.tools_completed)
+        self.assertEqual(parser.last_agent_message, "界" * 199 + "…")
 
     def test_tool_overlap_duplicate_events_and_bounded_progress(self):
         parser = get_adapter("codex").output_parser()

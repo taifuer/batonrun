@@ -4,11 +4,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -91,6 +92,12 @@ class TestLeaderCLI(unittest.TestCase):
         self.assertEqual(Path(compact["stderr_log"]).read_text().strip(), "精简验收")
         self.assertNotIn("command", compact)
         self.assertNotIn("prompt", compact)
+        with closing(sqlite3.connect(self.root / "state" / "state.db")) as db, db:
+            db.execute("UPDATE turns SET warnings_json=?, errors_json=? WHERE task_id=? AND turn_number=1",
+                       (json.dumps(["a", "b", "c"]), json.dumps(["1", "2", "3", "4"]), task))
+        preview = json.loads(self.cli("show", task, "--turn", "1", "--json", "--compact"))
+        self.assertEqual((preview["warnings"], preview["warning_count"], preview["warnings_omitted"]), (["a", "b"], 3, 1))
+        self.assertEqual((preview["errors"], preview["error_count"], preview["errors_omitted"]), (["1", "2"], 4, 2))
 
     def test_strict_console_with_non_utf8_project_and_submodule(self):
         project_name = "项目" + os.fsdecode(b"-\xfe")
@@ -157,6 +164,12 @@ class TestLeaderCLI(unittest.TestCase):
         self.assertEqual(report["turn"]["fork_mode"], "context_seeded")
         self.assertNotIn("fork", report["turn"]["command"])
         received = (self.repo / "received").read_text()
+        digest = received.split("<PRIOR_SESSION_DIGEST>\n", 1)[1].split("</PRIOR_SESSION_DIGEST>", 1)[0]
+        tid = report["task"]["task_id"]
+        for result in (report["turn"], json.loads(self.cli("progress", tid, "--json")),
+                       json.loads(self.cli("show", tid, "--json", "--compact"))):
+            self.assertEqual((result["seed_source"], result["seed_summary_chars"], result["seed_summary_truncated"]),
+                             ("manual", len(digest), False))
         for expected in [parent, "Target Git HEAD", summary.read_text(), "<NEW_TASK>\n实现"]:
             self.assertIn(expected, received)
 

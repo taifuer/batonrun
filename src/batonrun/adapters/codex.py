@@ -213,6 +213,7 @@ class CodexOutput(OutputParser):
             self.parsed.final_message = ""
             self.last_agent_message = self.last_agent_message_at = None
             self._pending_message = ""
+            self.recent_agent_messages.clear()
             self._active_tools.clear()
             self._finished_tools.clear()
             self.recent_activities.clear()
@@ -234,7 +235,7 @@ class CodexOutput(OutputParser):
                 text = item.get("text") or _extract_codex_text(item.get("content"))
                 if isinstance(text, str) and text.strip():
                     if item_type == "agent_message" or item.get("role") == "assistant":
-                        self.message(text, intermediate=None if phase is None else phase == "commentary")
+                        self.message(text, key=item.get("id"), intermediate=None if phase is None else phase == "commentary")
                     if kind == "item.completed" and item.get("phase") in (None, "final_answer"):
                         self.parsed.final_message = text.strip()
                     if kind == "item.completed" and item.get("phase") == "final_answer":
@@ -253,7 +254,7 @@ class CodexOutput(OutputParser):
                 elif status in ("completed", "success", "succeeded"):
                     success = True
                 self.tool(item.get("id"), str(name), finished=kind == "item.completed", success=success,
-                          new_start=kind == "item.started")
+                          new_start=kind == "item.started", native_type=item_type)
         elif kind == "turn.completed":
             self.completed = True
             if isinstance(event.get("usage"), dict):

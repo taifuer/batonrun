@@ -128,8 +128,10 @@ class RunControls(unittest.TestCase):
                                    *args, expected=expected).stdout)
 
     def test_watch_pins_task_and_turn_and_finishes_before_next_interval(self):
+        self.start("idle task awaiting review")
         id_file = self.root / "watch.id"
-        with subprocess.Popen([CLI, "start", "-a", "codex", "-C", self.repo, "-m", "live", "--task-id-file", id_file,
+        with subprocess.Popen([CLI, "fork", "-a", "codex", "-C", self.repo, "--from", "existing-session",
+                               "--permission", "readonly", "-m", "live", "--task-id-file", id_file,
                                "--json"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
             until = time.monotonic() + 6
             while not (self.repo / "ready").exists() and time.monotonic() < until:
@@ -139,12 +141,14 @@ class RunControls(unittest.TestCase):
             pinned = BatonrunService(StateStore(self.home)).watch(tid, .02)
             self.assertEqual(next(pinned)["status"], "running")
             self.assertEqual(next(pinned)["status"], "running")
-            with subprocess.Popen([CLI, "watch", "--latest", "-C", self.repo, "-a", "codex", "--interval", "600", "--jsonl"],
+            with subprocess.Popen([CLI, "watch", "--latest", "--running", "-C", self.repo, "-a", "codex", "--interval", "600", "--jsonl"],
                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as observer:
                 try:
                     self.assertTrue(select.select([observer.stdout], [], [], 4)[0])
                     first = json.loads(observer.stdout.readline())
                     self.assertEqual((first["task_id"], first["turn_number"], first["status"]), (tid, 1, "running"))
+                    self.assertEqual((first["permission"], first["fork_mode"], first["seed_summary_chars"],
+                                      first["seed_summary_truncated"]), ("read-only", "native", 0, False))
                     (self.repo / "release").touch()
                     worker.communicate(timeout=5)
                     self.assertEqual(worker.returncode, 0)
@@ -166,6 +170,10 @@ class RunControls(unittest.TestCase):
             self.assertEqual(final["last_agent_message"], "Checking the build.")
             self.assertTrue(final["last_agent_message_at"])
             self.assertEqual(final["recent_activities"][-1], "Finished long-test")
+            self.assertEqual(final["tool_counts_by_type"], {"shell": 2})
+            self.assertFalse(final["tool_counts_partial"])
+            self.assertEqual(final["recent_agent_messages"], [
+                {"text": "Checking the build.", "at": final["last_agent_message_at"], "truncated": False}])
             self.assertEqual(json.loads(self.cli("watch", tid, "--turn", 1, "--json").stdout)["turn_number"], 1)
             self.assertIsNone(json.loads(self.cli("progress", tid, "--json").stdout)["last_agent_message"])
             self.cli("watch", tid, "--interval", 0, expected=1)
@@ -181,10 +189,17 @@ class RunControls(unittest.TestCase):
         self.assertEqual(data.pop("last_agent_message"), "Still working")
         data.pop("last_agent_message_at")
         data.pop("recent_activities")
+        data.pop("recent_agent_messages")
+        data.pop("tool_counts_by_type")
+        data.pop("tool_counts_partial")
+        data["tools_completed"] = 5
         data["events_seen"] = 222  # Lifetime count from the old snapshot.
         sidecar.write_text(json.dumps(data))
         p = json.loads(self.cli("progress", tid, "--json").stdout)
         self.assertEqual((p["events_seen"], p["last_agent_message"], p["last_agent_message_at"]), (222, "Still working", None))
+        self.assertEqual(p["recent_agent_messages"], [{"text": "Still working", "at": None, "truncated": False}])
+        self.assertEqual(p["tool_counts_by_type"], {})
+        self.assertTrue(p["tool_counts_partial"])
         with log.open("a") as stream:
             stream.write(json.dumps(dict(type="diagnostic", data="z"*70000)) + "\n")
         p = json.loads(self.cli("progress", tid, "--json").stdout)
@@ -718,6 +733,60 @@ class RunControls(unittest.TestCase):
             self.assertEqual(set(timings), {"total", "database", "recovery"})
             self.assertGreaterEqual(timings["database"], 0)
 
+    def test_running_filter_includes_done_and_checks_and_rejects_ambiguity(self):
+        service = BatonrunService(StateStore(self.home))
+        first = self.start("first", "--permission", "readonly")["task"]["task_id"]
+        second = self.start("second")["task"]["task_id"]
+        self.cli("status", first, "done")
+        latest = ["progress", "--latest", "--running", "-C", self.repo, "-a", "codex", "--json"]
+        self.assertIn("No running", self.cli(*latest, expected=1).stdout)
+        self.cli("progress", first, "--running", expected=1)
+        a, b = service.store.get_task(first), service.store.get_task(second)
+        followup = service._new_turn(a, "resume", "codex", "review", a.active_session_id)
+        followup.permission = "read-only"
+        followup.model_settings = ModelSettings(effective_effort="high")
+        with service.store.running_turn(followup) as resumed:
+            listed = json.loads(self.cli("list", "--running", "--status", "done", "--json").stdout)
+            self.assertEqual([(r["task_id"], r["permission"], r["last_duration_sec"]) for r in listed],
+                             [(first, "read-only", None)])
+            self.assertEqual(json.loads(self.cli(*latest).stdout)["turn_number"], 2)
+            self.cli(*latest, "--turn", 1, expected=1)
+            self.cli(*latest, "-a", "agy", expected=1)
+            with service.store.running_turn(service._new_turn(b, "check", "check", "true", b.active_session_id)) as checking:
+                self.assertEqual({row["task_id"] for row in json.loads(self.cli("list", "--running", "--json").stdout)},
+                                 {first, second})
+                error = json.loads(self.cli(*latest, expected=1).stdout)["error"]
+                self.assertIn(first, error)
+                self.assertIn(second, error)
+                checking.status = "ok"
+            resumed.status = "ok"
+        self.cli("check", first, "--", "true")
+        rows = json.loads(self.cli("list", "--all", "--json").stdout)
+        self.assertEqual(rows, json.loads(self.cli("list", "--status", "all", "--json").stdout))
+        row = next(r for r in rows if r["task_id"] == first)
+        self.assertEqual((row["last_turn_action"], row["last_turn_status"], row["permission"],
+                          row["last_worker_turn_number"], row["effective_effort"]), ("check", "ok", "read-only", 2, "high"))
+        self.assertGreaterEqual(row["last_duration_sec"], 0)
+
+    def test_permissions_and_missing_binary_diagnostics_precede_dispatch(self):
+        self.assertIn("--permission write", self.cli("start", "-a", "codex", "-C", self.repo, "-m", "test",
+                      "--permission", "workspace-write", expected=2).stderr)
+        denied = self.cli("start", "-a", "opencode", "-C", self.repo, "-m", "test", "--permission", "readonly",
+                          "--json", expected=1)
+        self.assertIn("does not support --permission read-only", denied.stdout)
+        for binary, lookup in [(str(self.root / "missing"), "path"), ("batonrun-test-missing-worker", "PATH")]:
+            self.env["BATONRUN_CODEX_BIN"] = binary
+            receipt = self.root / "id"
+            out = self.cli("fork", "--from", "a0000000-1111-4111-8111-111111111111",
+                           "-a", "codex", "-C", self.repo, "-m", "test", "--worktree",
+                           "--task-id-file", receipt, "--json", expected=1)
+            data = json.loads(out.stdout)
+            self.assertEqual(data["diagnostic"], dict(kind="cli_not_found", agent="codex", binary=binary,
+                                                      lookup=lookup, override_env="BATONRUN_CODEX_BIN"))
+            self.assertFalse(receipt.exists())
+            self.assertEqual(json.loads(self.cli("list", "--all", "--json").stdout), [])
+            self.assertFalse((self.home / "worktrees").exists())
+
     def test_concurrent_id_writers_publish_exactly_one_task(self):
         other = self.root / "other"
         other.mkdir()
@@ -827,6 +896,21 @@ class RunControls(unittest.TestCase):
         self.assertIsNone(turn["requested_model"])
         self.assertEqual(turn["summary"], "Verified worker reply.")
 
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35), "fixture uses SQLite DROP COLUMN")
+    def test_v4_fork_preserves_native_mode_and_unknown_seed_metadata(self):
+        args = ["fork", "-a", "codex", "-C", self.repo, "--from", "a0000000-1111-4111-8111-111111111111",
+                "-m", "ok", "--json", "--compact"]
+        tid = json.loads(self.cli(*args).stdout)["task_id"]
+        with closing(sqlite3.connect(self.home / "state.db")) as db, db:
+            for name in ("seed_summary_chars", "seed_summary_truncated", "seed_source", "permission"):
+                db.execute(f"ALTER TABLE turns DROP COLUMN {name}")
+            db.execute("PRAGMA user_version=4")
+        detail = json.loads(self.cli("progress", tid, "--json").stdout)
+        self.assertEqual(detail["fork_mode"], "native")
+        for key in ("seed_summary_chars", "seed_summary_truncated", "seed_source", "permission"):
+            self.assertIsNone(detail[key])
+        self.assertIsNone(json.loads(self.cli("list", "--all", "--json").stdout)[0]["permission"])
+
     def test_model_effort_on_three_actions(self):
         for action in ("start", "resume", "fork"):
             with self.subTest(action=action):
@@ -873,6 +957,8 @@ class RunControls(unittest.TestCase):
                 fork = self.cli("fork", "-a", "codex", "-C", self.repo, "--from", sid, "-m", "ok", "--json")
                 turn = json.loads(fork.stdout)["turn"]
                 self.assertEqual(turn["fork_mode"], "native")
+                self.assertEqual((turn["seed_source"], turn["seed_summary_chars"], turn["seed_summary_truncated"]),
+                                 (None, 0, False))
                 self.assertEqual("--auto-seed" in fork.stderr, warn)
                 self.assertEqual(any("--auto-seed" in w for w in turn["warnings"]), warn)
                 self.assertNotEqual(turn["session_id_after"], sid)
@@ -899,9 +985,11 @@ class RunControls(unittest.TestCase):
         received = (Path(fork["task"]["workdir"]) / "received").read_text()
         for value in (base, "base for worker", "Verified worker reply.", sid): self.assertIn(value, received)
         for value in ("private", "different main head"): self.assertNotIn(value, received)
-        self.cli(*args, "--auto-seed", "--seed-max-chars", 15)
+        compact = json.loads(self.cli(*args, "--auto-seed", "--seed-max-chars", 15, "--compact").stdout)
         digest = (self.repo / "received").read_text().split("<PRIOR_SESSION_DIGEST>\n")[1].split("</PRIOR_SESSION_DIGEST>")[0]
         self.assertLessEqual(len(digest), 15)
+        self.assertEqual((compact["fork_mode"], compact["seed_source"], compact["seed_summary_chars"],
+                          compact["seed_summary_truncated"]), ("context_seeded", "auto", len(digest), True))
         handoff = self.root / "handoff.md"
         handoff.write_text("reviewed")
         for extra in (["--strict-native-fork"], ["--seed-summary", handoff], ["--seed-max-chars", "0"]):

@@ -15,7 +15,7 @@ from typing import Any, TextIO
 
 from batonrun import __version__
 from batonrun.adapters import SUPPORTED_AGENTS
-from batonrun.adapters.base import format_transcript_markdown
+from batonrun.adapters.base import BinaryNotFoundError, format_transcript_markdown
 from batonrun.models import MANUAL_SEED_CHARS, PERMISSION_MODES, TASK_STATUSES, TaskRecord, TurnRecord, display_text
 from batonrun.service import BatonrunService, ExecutionReport, recovery_advice, turn_details
 from batonrun.state import StateStore
@@ -100,7 +100,10 @@ def _compact_turn(task: TaskRecord, turn: TurnRecord | None) -> dict[str, Any]:
                     summary=_preview(turn.summary, 420, tail=turn.action == "check"), changed_count=len(turn.changed_files),
                     evidence_status=turn.evidence_status, diff_file=turn.diff_file, stdout_log=turn.stdout_log,
                     stderr_log=turn.stderr_log, last_md=str(path) if path else None, **asdict(turn.model_settings),
+                    permission=turn.permission, fork_mode=turn.fork_mode, seed_source=turn.seed_source,
+                    seed_summary_chars=turn.seed_summary_chars, seed_summary_truncated=turn.seed_summary_truncated,
                     errors=[_preview(s, 150) for s in turn.errors[:2]], error_count=len(turn.errors),
+                    errors_omitted=max(0, len(turn.errors) - 2), warnings_omitted=max(0, len(turn.warnings) - 2),
                     warnings=[_preview(s, 150) for s in turn.warnings[:2]], warning_count=len(turn.warnings))
         advice = recovery_advice(task, turn)
         if advice:
@@ -177,14 +180,22 @@ def _add_time_limits(parser: argparse.ArgumentParser, default: int) -> None:
                              "silent for minutes. Allow 480–600s or use 0 to disable this phase limit.")
 
 
+def _permission(value: str) -> str:
+    if value == "workspace-write":
+        raise argparse.ArgumentTypeError("For Codex use --permission write (maps to -s workspace-write).")
+    return "read-only" if value == "readonly" else value
+
+
 def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prompt", "-m", help="Prompt text (or '-' to read from stdin)")
     parser.add_argument("--prompt-file", "-f", help="Read literal Markdown/code from a file, or '-' for stdin")
     parser.add_argument(
         "--permission",
+        type=_permission,
         choices=PERMISSION_MODES,
         default="write",
-        help="Unified permission level mapped to each CLI (default: write)",
+        help="Default: write. read-only (alias readonly) / write map to Codex -s read-only / workspace-write, "
+             "Claude Code plan / acceptEdits and agy plan / accept-edits. OpenCode supports write, auto and yolo.",
     )
     parser.add_argument("--model", help="Override model passed to the worker CLI")
     parser.add_argument("--effort", help="Native reasoning effort or OpenCode variant (OpenCode requires --model)")
@@ -329,7 +340,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tasks = sub.add_parser("tasks", aliases=["list"], help="List tracked multi-project batonrun tasks")
     p_tasks.add_argument("--project", "-C", help="Filter by project directory")
     p_tasks.add_argument("--agent", "-a", choices=SUPPORTED_AGENTS)
-    p_tasks.add_argument("--status", choices=("all", *TASK_STATUSES), default="active")
+    status_filter = p_tasks.add_mutually_exclusive_group()
+    status_filter.add_argument("--status", choices=("all", *TASK_STATUSES), help="Task lifecycle (default: active)")
+    status_filter.add_argument("--all", dest="status", action="store_const", const="all", help="Alias for --status all")
+    p_tasks.add_argument("--running", action="store_true", help="Only tasks with a running turn, across statuses unless filtered")
     p_tasks.add_argument("--limit", type=int, default=50)
     p_tasks.add_argument("--json", action="store_true")
 
@@ -354,6 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_progress.add_argument("--json", action="store_true")
     p_progress.add_argument("--compact", action="store_true", help="Print JSON on a single line")
     for reader in (p_progress, p_watch):
+        reader.add_argument("--running", action="store_true", help="With --latest, select and pin the only running turn")
         reader.add_argument("--turn", type=int, help="Observe this exact turn (default: current turn at startup)")
     p_watch.add_argument("--interval", type=_seconds, default=600, help="Seconds between reports (default: 600)")
     p_watch.add_argument("--jsonl", "--json", dest="json", action="store_true", help="Write one JSON object per report")
@@ -363,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_extend.add_argument("--add", type=_seconds, help="Positive number of seconds to add to the total deadline")
     p_extend.add_argument("--tool-idle-timeout", type=_seconds, help="Set tool idle limit for this turn (0 disables)")
     p_extend.add_argument("--reasoning-idle-timeout", type=_seconds, help="Set reasoning idle limit for this turn (0 disables)")
-    p_extend.add_argument("--turn", type=int, help="Only extend if this exact turn is still running")
+    p_extend.add_argument("--turn", type=int, help="Pin this turn for a scheduled extension (default: current running turn)")
     p_extend.add_argument("--json", action="store_true")
 
     # status
@@ -442,15 +457,24 @@ def main(argv: list[str] | None = None) -> int:
         ):
             raise ValueError("--include-timings requires JSON output without --log or --diff.")
         if args.command in ("progress", "watch", "show", "inspect"):
+            running = getattr(args, "running", False)
             if args.latest:
                 scope = args.project or "."
-                matches = service.store.list_tasks(project_dir=scope, agent=args.agent, limit=2)
+                state = "running" if running else "active"
+                matches = service.store.list_tasks(project_dir=scope, agent=args.agent, limit=2,
+                                                   running=running, status="all" if running else "active")
                 if not matches:
-                    raise ValueError(f"No active task for {scope} with the selected worker filter.")
+                    raise ValueError(f"No {state} task for {scope} with the selected worker filter.")
                 if len(matches) > 1:
                     ids = ", ".join(t.task_id for t in matches)
-                    raise ValueError(f"Multiple active tasks for {scope} ({ids}). Select an explicit task ID.")
+                    raise ValueError(f"Multiple {state} tasks for {scope} ({ids}). Select an explicit task ID.")
                 args.task_id = matches[0].task_id
+                if running:
+                    if args.turn is not None and args.turn != matches[0].turns_count:
+                        raise ValueError(f"The selected running turn is {matches[0].turns_count}, not {args.turn}.")
+                    args.turn = matches[0].turns_count
+            elif running:
+                raise ValueError("--running requires --latest when observing a turn.")
             elif args.project or args.agent:
                 raise ValueError("--project and --agent select a task only with --latest.")
         if getattr(args, "compact", False) and (
@@ -482,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     if args.auth:
                         _print_text(f"    auth: {a['auth']['status']} ({a['auth']['check']})")
+                    _print_text(f"    permissions: {', '.join(a['supported_permissions'])}")
             return int(args.permissions and data["permissions"]["status"] == "review")
 
         if args.command == "sessions":
@@ -679,7 +704,8 @@ def main(argv: list[str] | None = None) -> int:
             tasks = service.store.list_tasks(
                 project_dir=args.project,
                 agent=args.agent,
-                status=args.status,
+                status=args.status or ("all" if args.running else "active"),
+                running=args.running,
                 limit=args.limit,
             )
             if args.json:
@@ -692,6 +718,9 @@ def main(argv: list[str] | None = None) -> int:
                         f"{t.task_id}  [{t.status:<8}]  {t.agent:<8} turns={t.turns_count:<2}  {t.updated_at}  {t.title}"
                     )
                     _print_text(f"          project: {t.project_dir} ({t.isolation})")
+                    if t.last_turn_action:
+                        _print_text(f"          last: {t.last_turn_action} {t.last_turn_status}"
+                                    + (f" ({t.last_duration_sec}s)" if t.last_duration_sec is not None else ""))
                     if t.workdir != t.project_dir:
                         _print_text(f"          workdir: {t.workdir} (branch={t.worktree_branch})")
                     sess_str = t.active_session_id or "(none)"
@@ -838,7 +867,10 @@ def main(argv: list[str] | None = None) -> int:
         if metadata and isinstance(exc, sqlite3.OperationalError) and ("locked" in message or "busy" in message):
             message += ". Another process holds the BatonRun database lock. Retry after its transaction finishes."
         if getattr(args, "json", False):
-            metadata_json({"error": message, "error_type": type(exc).__name__},
+            detail = {"error": message, "error_type": type(exc).__name__}
+            if isinstance(exc, BinaryNotFoundError):
+                detail.update(error_type="RuntimeError", diagnostic=exc.diagnostic)
+            metadata_json(detail,
                           compact=args.command == "watch" or getattr(args, "compact", False))
         else:
             _print_text(f"Error: {message}", file=sys.stderr)

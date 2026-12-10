@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from batonrun.models import ModelSettings, TaskRecord, TurnInfo, TurnRecord, display_text
+from batonrun.models import ModelSettings, TaskListItem, TaskRecord, TurnInfo, TurnRecord, display_text
 from batonrun.private_files import private_opener, reserve_database
 
 
@@ -77,7 +77,7 @@ class StateStore:
             return
         if self.db_path.is_file():
             with closing(self._raw_connect()) as conn:
-                if conn.execute("PRAGMA user_version").fetchone()[0] >= 4:
+                if conn.execute("PRAGMA user_version").fetchone()[0] >= 5:
                     self._initialized = True
                     return
         for directory in (self.home, self.logs_root, self.locks_root, self.worktrees_root):
@@ -109,13 +109,13 @@ class StateStore:
     def _init_db(self) -> None:
         with closing(self._raw_connect()) as conn, conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version >= 4:
+            if version >= 5:
                 return
             if version >= 2:
                 conn.execute("BEGIN IMMEDIATE")
                 if version == 2:
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)")
-                self._add_model_settings(conn)
+                self._add_turn_metadata(conn)
                 return
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
@@ -177,15 +177,19 @@ class StateStore:
                 conn.execute("ALTER TABLE turns ADD COLUMN timeout_reason TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_running ON turns(task_id) WHERE status='running'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(active_session_id,agent)")
-            self._add_model_settings(conn)
+            self._add_turn_metadata(conn)
             self._recover_legacy_first_turns(conn)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)")
 
     @staticmethod
-    def _add_model_settings(conn: sqlite3.Connection) -> None:
-        if "model_json" not in {row["name"] for row in conn.execute("PRAGMA table_info(turns)")}:
-            conn.execute("ALTER TABLE turns ADD COLUMN model_json TEXT NOT NULL DEFAULT '{}'")
-        conn.execute("PRAGMA user_version=4")
+    def _add_turn_metadata(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(turns)")}
+        for name, definition in (("model_json", "TEXT NOT NULL DEFAULT '{}'"), ("permission", "TEXT"),
+                                 ("seed_source", "TEXT"), ("seed_summary_chars", "INTEGER"),
+                                 ("seed_summary_truncated", "INTEGER")):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE turns ADD COLUMN {name} {definition}")
+        conn.execute("PRAGMA user_version=5")
 
     def _recover_legacy_first_turns(self, conn: sqlite3.Connection) -> None:
         # v1 created the task and logs before dispatch, but wrote the first
@@ -342,6 +346,8 @@ class StateStore:
             evidence_status=row["evidence_status"],
             timeout_reason=row["timeout_reason"],
             model_settings=ModelSettings(**json.loads(row["model_json"])),
+            permission=row["permission"], seed_source=row["seed_source"], seed_summary_chars=row["seed_summary_chars"],
+            seed_summary_truncated=None if row["seed_summary_truncated"] is None else bool(row["seed_summary_truncated"]),
         )
 
     def create_task(
@@ -414,7 +420,8 @@ class StateStore:
                 raise KeyError(f"Task not found: {target}")
             row = conn.execute("""SELECT task_id, turn_number, agent, CASE WHEN agent='agy' AND status='ok'
                 AND evidence_status='unknown' AND trim(summary)='' THEN 'no_reply' ELSE status END AS status,
-                stdout_log, stderr_log, created_at, duration_sec, evidence_status, timeout_reason, model_json FROM turns
+                stdout_log, stderr_log, created_at, duration_sec, evidence_status, timeout_reason, model_json,
+                permission, fork_mode, seed_source, seed_summary_chars, seed_summary_truncated FROM turns
                 WHERE task_id=? AND turn_number=?""", (task.task_id, task.turns_count if number is None else number)).fetchone()
             if row is None:
                 if number is not None:
@@ -422,6 +429,8 @@ class StateStore:
                 return task, None
             fields = dict(row)
             fields["model_settings"] = ModelSettings(**json.loads(fields.pop("model_json")))
+            if fields["seed_summary_truncated"] is not None:
+                fields["seed_summary_truncated"] = bool(fields["seed_summary_truncated"])
             for key in ("stdout_log", "stderr_log"):
                 fields[key] = _read_path(fields[key])
             return task, TurnInfo(**fields)
@@ -441,6 +450,8 @@ class StateStore:
 
     def source_history(self, agent: str, sid: str) -> tuple[TaskRecord | None, int]:
         """Look up tracked worker turns without reading native logs or counting check turns."""
+        if not self.db_path.exists():
+            return None, 0
         with self._connect() as conn:
             task = self._active_session(conn, sid, agent)
             if task is None:
@@ -493,28 +504,43 @@ class StateStore:
         agent: str | None = None,
         status: str | None = "active",
         limit: int = 50,
-    ) -> list[TaskRecord]:
+        running: bool = False,
+    ) -> list[TaskListItem]:
         if not self.db_path.exists():
             return []
         clauses: list[str] = []
         params: list[Any] = []
         norm = str(Path(project_dir).expanduser().resolve()) if project_dir else None
         if norm is not None:
-            clauses.append("project_dir = ?")
+            clauses.append("t.project_dir = ?")
             params.append(_db_path(norm))
         if agent:
-            clauses.append("agent = ?")
+            clauses.append("t.agent = ?")
             params.append(agent)
         if status and status != "all":
-            clauses.append("status = ?")
+            clauses.append("t.status = ?")
             params.append(status)
+        if running:
+            clauses.append("r.status = 'running'")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM tasks {where} ORDER BY updated_at DESC LIMIT ?"
+        # A later independent check has its own outcome but no worker permission or effort.
+        sql = f"""SELECT t.*, r.action AS last_turn_action,
+            CASE WHEN r.agent='agy' AND r.status='ok' AND r.evidence_status='unknown' AND trim(r.summary)=''
+                 THEN 'no_reply' ELSE r.status END AS last_turn_status,
+            CASE WHEN r.status!='running' THEN r.duration_sec END AS last_duration_sec,
+            w.turn_number AS last_worker_turn_number, w.model_json, w.permission
+            FROM tasks t LEFT JOIN turns r ON r.task_id=t.task_id AND r.turn_number=t.turns_count
+            LEFT JOIN turns w ON w.id=CASE WHEN r.action!='check' THEN r.id ELSE (
+                SELECT id FROM turns WHERE task_id=t.task_id AND action!='check' ORDER BY turn_number DESC LIMIT 1
+            ) END {where} ORDER BY t.updated_at DESC, t.task_id LIMIT ?"""
         params.append(limit)
         with self._connect() as conn:
             self._recover_interrupted(conn, project=norm, task_agent=agent)
             rows = conn.execute(sql, params).fetchall()
-        return [self._row_to_task(r) for r in rows]
+        return [TaskListItem(**vars(self._row_to_task(r)), last_turn_action=r["last_turn_action"],
+                             last_turn_status=r["last_turn_status"], last_duration_sec=r["last_duration_sec"],
+                             last_worker_turn_number=r["last_worker_turn_number"], permission=r["permission"],
+                             effective_effort=json.loads(r["model_json"] or "{}").get("effective_effort")) for r in rows]
 
     def update_task(
         self,
@@ -585,6 +611,8 @@ class StateStore:
             "errors_json": json.dumps(turn.errors), "created_at": turn.created_at or utc_now(),
             "evidence_status": turn.evidence_status, "timeout_reason": turn.timeout_reason,
             "model_json": json.dumps(asdict(turn.model_settings)),
+            "permission": turn.permission, "seed_source": turn.seed_source,
+            "seed_summary_chars": turn.seed_summary_chars, "seed_summary_truncated": turn.seed_summary_truncated,
         }
 
     @staticmethod

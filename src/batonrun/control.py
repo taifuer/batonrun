@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from batonrun.adapters.base import OutputParser, activity_preview
+from batonrun.adapters.base import TOOL_CATEGORIES, OutputParser, activity_preview
 from batonrun.models import TurnInfo, TurnRecord, display_text
 from batonrun.private_files import private_opener
 
@@ -36,7 +36,7 @@ def _write(path: Path, data: dict) -> None:
 def _read(turn: TurnInfo | TurnRecord, suffix: str) -> dict:
     try:
         with _sidecar(turn, suffix).open("rb") as stream:
-            data = json.loads(stream.read(16 * 1024))
+            data = json.loads(stream.read(64 * 1024))
         if not isinstance(data, dict) or (data.get("task_id"), data.get("turn")) != (turn.task_id, turn.turn_number):
             return {}
         if suffix == ".control.json":
@@ -65,6 +65,18 @@ def _read(turn: TurnInfo | TurnRecord, suffix: str) -> dict:
                 result.update(last_agent_message=activity_preview(data["last_agent_message"] or "", 200) or None,
                               last_agent_message_at=data.get("last_agent_message_at"),
                               recent_activities=[activity_preview(s) for s in data["recent_activities"][-3:]])
+            counts = data.get("tool_counts_by_type")
+            if (isinstance(counts, dict) and counts.keys() <= TOOL_CATEGORIES
+                    and all(type(n) is int and n >= 0 for n in counts.values())):
+                result.update(tool_counts_by_type=counts, tool_counts_partial=sum(counts.values()) != data["tools_completed"])
+            messages = data.get("recent_agent_messages")
+            if isinstance(messages, list) and all(
+                isinstance(m, dict) and isinstance(m.get("text"), str) and isinstance(m.get("truncated"), bool)
+                and (m.get("at") is None or isinstance(m["at"], str)) for m in messages[-3:]
+            ):
+                result["recent_agent_messages"] = [
+                    dict(text=activity_preview(m["text"], 400), at=m.get("at"),
+                         truncated=m["truncated"] or len(m["text"]) > 400) for m in messages[-3:]]
             if isinstance(data.get("idle_since"), (float, int)) and math.isfinite(data["idle_since"]):
                 result["idle_since"] = data["idle_since"]
             return result

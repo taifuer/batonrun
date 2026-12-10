@@ -114,6 +114,8 @@ Leader 负责规划、编排和验收。需要多名 Worker 时，给每项工�
 | 场景 | 用法 |
 | --- | --- |
 | 从另一个终端看进度 | `batonrun progress --latest -C . --json` 选中项目中唯一的 active 任务，可加 `--agent codex`。多个候选时用 `batonrun list -C .` 选任务号。`show/inspect` 同样支持 `--latest`。进度包含工具运行秒数、总剩余时间 `remaining_sec` 和累计重连数 `reconnect_count` |
+| 只找正在执行的一轮 | `batonrun progress --latest --running -C . --agent codex --json` 和 `watch --latest --running` 固定匹配到的轮次。可以找到正在检查或只读续聊的已结单任务。没有匹配会报错，多个匹配时会给出候选任务号；用 `list --running -C .` 查看全部 |
+| 回顾历史参数 | `batonrun list --all --json` 等同于 `--status all`。`last_turn_action`、`last_turn_status` 和 `last_duration_sec` 属于最近一轮，运行中耗时在 `progress` 查。`permission` 和 `effective_effort` 属于 `last_worker_turn_number` 指向的工作轮，旧记录里的未知值为 `null` |
 | 看 worker 最终答复 | 派工加 `--json --compact` 取得 420 字符预览和完整回复的文件路径 `last_md`，无文件时为 `null`。用 `batonrun show <任务号> --last` 读全文，或加 `--json` 取正文和轮次。默认跳过独立 `check`，`--turn N` 精确选轮。旧任务可回退到数据库中的成功回复 |
 | 为长任务设时限 | `--timeout 1800` 限制等锁、派工准备和 worker 执行的总时长，进程清理和证据整理可能稍后结束。`--lock-wait 10` 单独限制等锁时间。`--idle-timeout 300` 可在 stdout 和 stderr 都安静 300 秒时结束 worker，默认关闭 |
 | 给当前轮次加时间 | `batonrun extend <任务号> --turn 2 --add 900 --tool-idle-timeout 600` 原子更新两个时限。总时长增量并发累加，阶段阈值取最近一次对该阶段的设置。可以只改阶段阈值，0 关闭该阶段的限制。普通 `check` 只有工具阶段 |
@@ -147,6 +149,14 @@ TASK
 `last_agent_message` 保留本轮最近一条可确认的公开阶段说明，合并为单行，最多 200 字。工具输出和最终答复各有自己的位置。原生事件尚未给出可确认的阶段说明时，该字段为 `null`。`last_agent_message_at` 是 BatonRun 收到说明的时间。`recent_activities` 按先后顺序列出最近三条工具活动，`last_activity` 是最近活动的 160 字预览。读取旧记录或损坏的快照时，最多回看 stdout 末尾 64 KiB 和 stderr 末尾 4 KiB。回看范围外的说明为 `null`。从日志找回说明时，原始接收时间也为 `null`。由日志重建的计数在窗口被截断时带有 `truncated=true`。并行工具有明确开始事件但缺少调用 ID 时，BatonRun 跟踪尚未结束的数量。无法判定哪一个调用仍在执行时，工具耗时显示为 `null`。
 
 ### 定时查看长任务
+
+`recent_agent_messages` 保留最近三条可确认的公开进度说明，每条最多 400 个字符，并带有接收时间 `at` 和裁剪标记 `truncated`。`tool_counts_by_type` 按原生工具类型累计已结束的调用，键包括 `shell`、`file_change`、`file_read`、`web_search`、`mcp` 和 `other`。例如，通过 shell 跑测试计入 `shell`。失败的工具也计入完成次数。旧快照只能从部分日志重建分类时，`tool_counts_partial` 为 `true`。
+
+交互时可执行 `batonrun extend <任务号> --add 600` 续当前轮；定时脚本应传入观察时的 `--turn N`，以免延长下一轮。如需保存定时进展，将 `watch --jsonl` 的 stdout 重定向到文件即可。
+
+在 `fork` 的运行中进度、完成结果和 `show --json --compact` 中，`fork_mode` 为 `native` 或 `context_seeded`。`seed_source` 可取 `manual`（文件）、`auto`（自动交接）或 `transcript`（适配器会话摘要）。`seed_summary_chars` 是实际发往子会话的摘要字符数，包含来源、工作目录等已注入的标题，不含包装标签和新任务。`seed_summary_truncated` 标出源内容的节选或预算裁剪。原生 fork 的字符数为 0；旧记录未保存的字段为 `null`。
+
+精简输出展示前两条错误和警告。`error_count`、`warning_count` 是总数，`errors_omitted`、`warnings_omitted` 是未展示的条数。用 `show <任务号> --turn N --json` 读取完整列表。
 
 ```bash
 # 在另一个终端观察某一轮，每 10 分钟输出一行 JSON。
@@ -216,6 +226,8 @@ Codex 支持完整 UUID 或唯一前缀。跨目录、二次 fork 的标准 roll
 
 ### 统一权限映射 (`--permission`)
 
+`readonly` 是 `read-only` 的拼写别名。习惯使用 Codex 原生 `workspace-write` 时，派工参数写作 `--permission write`。可以用 `batonrun doctor` 查看各适配器接受的档位。
+
 | BatonRun 权限档位 | `codex` | `agy` | `claude` | `opencode` |
 | :--- | :--- | :--- | :--- | :--- |
 | `read-only` | `-s read-only` | `--mode plan` | `--permission-mode plan` | 当前不支持，派工前报错 |
@@ -224,6 +236,8 @@ Codex 支持完整 UUID 或唯一前缀。跨目录、二次 fork 的标准 roll
 | `yolo` | `--dangerously-bypass-approvals-and-sandbox` | `--mode auto --dangerously-skip-permissions` | `--permission-mode bypassPermissions --dangerously-skip-permissions` | `--auto` |
 
 ### 环境变量覆写（便于自定义路径与测试）
+
+派工前找不到 CLI 时，JSON 的 `diagnostic` 给出 `agent`、配置的 `binary`、查找方式 `lookup`（`PATH` 搜索或 `path` 指定路径）及对应的 `override_env`。修复安装或路径后可重新派工。首次派工的二进制预检先于任务登记和工作树创建。
 
 - `BATONRUN_HOME`：自定义状态库与日志目录（默认 `~/.batonrun`）
 - `BATONRUN_CODEX_BIN` / `BATONRUN_AGY_BIN` / `BATONRUN_CLAUDE_BIN` / `BATONRUN_OPENCODE_BIN`：覆写各 CLI 可执行文件路径

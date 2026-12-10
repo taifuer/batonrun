@@ -218,6 +218,12 @@ class TestServiceAndCLI(unittest.TestCase):
         )
         self.assertEqual(rep.turn.status, "ok")
         self.assertEqual(rep.turn.fork_mode, "context_seeded")
+        self.assertEqual(rep.turn.seed_source, "transcript")
+        self.assertGreater(rep.turn.seed_summary_chars, len("Plan X Decision Y"))
+        self.assertFalse(rep.turn.seed_summary_truncated)
+        clipped = self.service.fork_task(agent="agy", project_dir=str(self.repo), source_session_id="agy-orig-1",
+                                         prompt="Review the decision", seed_max_chars=4)
+        self.assertTrue(clipped.turn.seed_summary_truncated)
         self.assertEqual(rep.turn.summary, "seed=True")
         self.assertEqual(rep.turn.usage, {"total_tokens": 17})
         self.assertEqual(rep.task.active_session_id, "agy-conv-new-777")

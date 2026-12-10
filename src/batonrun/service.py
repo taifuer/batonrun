@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from batonrun.adapters import all_adapters, get_adapter
-from batonrun.adapters.base import BaseAdapter, activity_preview, build_context_seed_prompt
+from batonrun.adapters.base import BaseAdapter, activity_preview, build_context_seed_prompt, format_transcript_markdown
 from batonrun.control import TurnControl, extend_turn, progress_fields
 from batonrun.diagnostics import probe_auth, storage_permissions
 from batonrun.git_ops import (
@@ -36,6 +36,7 @@ from batonrun.models import (
     MANUAL_SEED_CHARS,
     ModelSettings,
     RunRequest,
+    SeedContext,
     SessionInfo,
     SessionTranscript,
     TaskRecord,
@@ -167,6 +168,7 @@ class BatonrunService:
         for adapter in all_adapters():
             info = adapter.doctor()
             entry = info.to_dict()
+            entry["supported_permissions"] = list(adapter.supported_permissions)
             if auth:
                 entry["auth"] = probe_auth(adapter.name, info.resolved_path)
             agents.append(entry)
@@ -373,7 +375,7 @@ class BatonrunService:
         stream_stderr: bool,
         strict_native_fork: bool,
         task_id_file: Path | None = None,
-        fork_context_preamble: str | None = None,
+        seed: SeedContext | None = None,
         history_warning: str | None = None,
         reopen: bool = False,
         checkout: ManagedWorktree | None = None,
@@ -395,6 +397,12 @@ class BatonrunService:
                 session_id = task.active_session_id
             reservation = self._new_turn(task, action, adapter.name, prompt, session_id)
             reservation.model_settings = ModelSettings(requested_model=model, requested_effort=effort)
+            reservation.permission = permission
+            if action == "fork":
+                reservation.fork_mode = "context_seeded" if seed else "native"
+                reservation.seed_source = seed.source if seed else None
+                reservation.seed_summary_chars = len(seed.text) if seed else 0
+                reservation.seed_summary_truncated = seed.truncated if seed else False
             if history_warning:
                 reservation.warnings.append(history_warning)
                 print(display_text(f"WARNING: {history_warning}"), file=sys.stderr, flush=True)
@@ -411,8 +419,8 @@ class BatonrunService:
                         if task_id_file is not None:
                             _publish_task_id(task_id_file, task.task_id)
                         req = RunRequest(
-                            action="start" if fork_context_preamble is not None else action,
-                            workdir=str(workdir), prompt=fork_context_preamble or prompt,
+                            action="start" if seed else action,
+                            workdir=str(workdir), prompt=build_context_seed_prompt(seed.text, prompt) if seed else prompt,
                             session_id=session_id, permission=permission, model=model, effort=effort,
                             add_dirs=[str(Path(d).expanduser().resolve()) for d in add_dirs],
                             output_schema=output_schema, extra_args=extra_args,
@@ -421,7 +429,7 @@ class BatonrunService:
                         )
                         spec = adapter.build_command(req)
                         turn.command = spec.argv
-                        turn.fork_mode = "context_seeded" if fork_context_preamble is not None else spec.fork_mode
+                        turn.fork_mode = "context_seeded" if seed else spec.fork_mode
                         self._remaining(deadline)
                         before = context.enter_context(capture_snapshot(workdir))
                         self._remaining(deadline)
@@ -642,7 +650,7 @@ class BatonrunService:
         if not proj_path.is_dir():
             raise FileNotFoundError(f"Project directory does not exist: {proj_path}")
 
-        fork_preamble: str | None = None
+        seed: SeedContext | None = None
         history_warning = None
         auto_report = None
         if seed_max_chars is None:
@@ -653,7 +661,8 @@ class BatonrunService:
             if seed_max_chars <= 0:
                 raise ValueError("--auto-seed requires a positive --seed-max-chars budget.")
             source_session_id = adapter.resolve_session_id(source_session_id)
-            auto_report, source_session_id, history_warning = self._auto_report(adapter, source_session_id, seed_max_chars)
+            auto_report, source_session_id, history_warning, report_clipped = self._auto_report(
+                adapter, source_session_id, seed_max_chars)
         elif seed_summary is not None:
             if strict_native_fork:
                 raise ValueError("--seed-summary and --strict-native-fork select different fork modes.")
@@ -684,7 +693,7 @@ class BatonrunService:
                                  "Supply a reviewed summary with --seed-summary FILE.")
             history_warning = transcript.info.extra.get("history_warning")
             source_session_id = transcript.info.session_id
-            fork_preamble = build_context_seed_prompt(transcript, prompt)
+            seed = SeedContext("transcript", format_transcript_markdown(transcript), transcript.truncated)
 
         name = title or _default_title(prompt, f"fork {source_session_id[:8]}")
         with self._new_task(adapter, proj_path, name, source_session_id,
@@ -695,9 +704,12 @@ class BatonrunService:
                                      capture_output=True, text=True, errors="replace", timeout=5) if shutil.which("git") else None
                 context = (f"Source: {adapter.name} {source_session_id}\nTarget workdir: {task.workdir}\n"
                            + ("Target Git log (HEAD first):\n" + log.stdout[:1200] if log and log.returncode == 0 else ""))
-                prefix = (context.rstrip() + "\n\n")[:max(0, seed_max_chars - min(len(auto_report), (seed_max_chars + 1) // 2))]
+                context = context.rstrip() + "\n\n"
+                prefix = context[:seed_max_chars - min(len(auto_report), (seed_max_chars + 1) // 2)]
                 digest = prefix + auto_report[:seed_max_chars - len(prefix)]
-                fork_preamble = build_context_seed_prompt(digest, prompt)
+                clipped = (report_clipped or len(digest) < len(context) + len(auto_report)
+                           or bool(log and log.returncode == 0 and len(log.stdout) > 1200))
+                seed = SeedContext("auto", digest, clipped)
             elif seed_summary is not None:
                 # An existing worktree branch may start at a different commit than the project.
                 digest = (f"Leader-provided summary of {adapter.name} session {source_session_id}\n"
@@ -706,18 +718,18 @@ class BatonrunService:
                                       capture_output=True, text=True, timeout=5)
                 if head.returncode == 0:
                     digest += f"Target Git HEAD: {head.stdout.strip()}\n"
-                fork_preamble = build_context_seed_prompt(digest + "\n" + seed_summary.strip() + "\n", prompt)
+                seed = SeedContext("manual", digest + "\n" + seed_summary.strip() + "\n", False)
             return self._execute_turn(
                 task=task, adapter=adapter, action="fork", prompt=prompt,
                 session_id=source_session_id, permission=permission, model=model, effort=effort,
                 add_dirs=add_dirs or [], output_schema=output_schema, extra_args=extra_args or [],
                 deadline=deadline, lock_wait_sec=lock_wait_sec, idle_timeout_sec=idle_timeout_sec, phases=phases,
                 stream_stderr=stream_stderr, checkout=checkout,
-                strict_native_fork=strict_native_fork, fork_context_preamble=fork_preamble,
+                strict_native_fork=strict_native_fork, seed=seed,
                 history_warning=history_warning, task_id_file=task_id_file,
             )
 
-    def _auto_report(self, adapter: BaseAdapter, sid: str, budget: int) -> tuple[str, str, str | None]:
+    def _auto_report(self, adapter: BaseAdapter, sid: str, budget: int) -> tuple[str, str, str | None, bool]:
         task, count = self.store.source_history(adapter.name, sid)
         if task and count:
             latest = self.store.get_turn(task.task_id, worker_only=True)
@@ -728,7 +740,7 @@ class BatonrunService:
             if adapter.name != "agy":
                 files = "\n".join(latest.changed_files[:12])
                 report = latest.summary.strip() + ("\n\nChanged files:\n" + files if files else "")
-                return report, sid, None
+                return report, sid, None, len(latest.changed_files) > 12
         # agy's native active branch can change when the user rewinds the TUI.
         transcript = adapter.read_session(sid, last_turns=1, max_chars=budget)
         if transcript is None:
@@ -737,7 +749,8 @@ class BatonrunService:
             raise ValueError("Cannot verify the active agy branch. Use --seed-summary FILE.")
         if not transcript.messages or transcript.messages[-1].role != "assistant":
             raise ValueError("No final worker reply at the end of the source session. Use --seed-summary FILE.")
-        return transcript.messages[-1].text, transcript.info.session_id, transcript.info.extra.get("history_warning")
+        return (transcript.messages[-1].text, transcript.info.session_id,
+                transcript.info.extra.get("history_warning"), transcript.truncated)
 
     def _fork_warning(self, adapter: BaseAdapter, sid: str) -> str | None:
         _, turns = self.store.source_history(adapter.name, sid)
@@ -951,10 +964,13 @@ class BatonrunService:
             if not turn or turn.status != "running":
                 fields["current_tool"] = None
         else:
-            if "last_agent_message" not in fields:
+            if any(k not in fields for k in ("last_agent_message", "recent_agent_messages", "tool_counts_by_type")):
                 replay = read_progress(turn.agent, turn.stdout_log)
-                for key in ("last_agent_message", "last_agent_message_at", "recent_activities"):
-                    fields[key] = replay[key]
+                if "tool_counts_by_type" not in fields:
+                    fields["tool_counts_partial"] = replay["tool_counts_partial"] or replay["tools_completed"] != fields["tools_completed"]
+                for key in ("last_agent_message", "last_agent_message_at", "recent_activities",
+                            "recent_agent_messages", "tool_counts_by_type"):
+                    fields.setdefault(key, replay[key])
             if not fields["last_activity"] and turn.stderr_log:
                 stderr = read_progress("check", None, turn.stderr_log)
                 if stderr["last_activity"]:
@@ -967,6 +983,10 @@ class BatonrunService:
             "started_at": started_at, "elapsed_sec": elapsed,
             "stdout_log": turn.stdout_log if turn else None, "stderr_log": turn.stderr_log if turn else None,
             "timeout_reason": turn.timeout_reason if turn else None,
+            "permission": turn.permission if turn else None, "fork_mode": turn.fork_mode if turn else None,
+            "seed_source": turn.seed_source if turn else None,
+            "seed_summary_chars": turn.seed_summary_chars if turn else None,
+            "seed_summary_truncated": turn.seed_summary_truncated if turn else None,
             **asdict(turn.model_settings if turn else ModelSettings()),
             **fields,
         }

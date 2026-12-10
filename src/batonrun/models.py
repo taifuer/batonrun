@@ -104,6 +104,13 @@ class ModelSettings:
     effective_effort_source: str | None = None
 
 
+@dataclass(frozen=True)
+class SeedContext:
+    source: str
+    text: str
+    truncated: bool
+
+
 @dataclass
 class ParsedOutput:
     session_id: str | None = None
@@ -147,6 +154,11 @@ class TurnInfo:
     evidence_status: str
     timeout_reason: str | None
     model_settings: ModelSettings = field(default_factory=ModelSettings)
+    permission: str | None = None
+    fork_mode: str | None = None
+    seed_source: str | None = None
+    seed_summary_chars: int | None = None
+    seed_summary_truncated: bool | None = None
 
 
 @dataclass
@@ -177,6 +189,10 @@ class TurnRecord:
     evidence_status: str = "unknown"
     timeout_reason: str | None = None
     model_settings: ModelSettings = field(default_factory=ModelSettings)
+    permission: str | None = None
+    seed_source: str | None = None
+    seed_summary_chars: int | None = None
+    seed_summary_truncated: bool | None = None
 
     def __post_init__(self) -> None:
         # Also recognize older agy turns stored as successful with no recorded reply.
@@ -241,3 +257,13 @@ class TaskRecord:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class TaskListItem(TaskRecord):
+    last_turn_action: str | None
+    last_turn_status: str | None
+    last_duration_sec: float | None
+    last_worker_turn_number: int | None
+    effective_effort: str | None
+    permission: str | None
