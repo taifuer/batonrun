@@ -22,7 +22,7 @@ python -m pip install -e .
 batonrun doctor
 ```
 
-普通安装用 `python -m pip install .`。下载了发行版 wheel 时，可在虚拟环境中执行 `python -m pip install ./batonrun-0.2.0-py3-none-any.whl`。开发时也可以把仓库的入口直接放进 `PATH`。
+普通安装用 `python -m pip install .`。下载了发行版 wheel 时，可在虚拟环境中执行 `python -m pip install ./batonrun-0.3.0-py3-none-any.whl`。开发时也可以把仓库的入口直接放进 `PATH`。
 
 ```bash
 mkdir -p "$HOME/.local/bin"

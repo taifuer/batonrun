@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batonrun"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight multi-agent CLI handoff, session fork/resume, and evidence bridge for Codex, Antigravity (agy), Claude Code, and OpenCode."
 readme = "README.md"
 license = "MIT"
