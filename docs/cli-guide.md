@@ -54,7 +54,24 @@ batonrun install-skill --target agy
 
 Leader 负责规划、编排和验收。需要多名 Worker 时，给每项工作分别运行 `start` 或 `fork`，保存各自的任务号。并行改文件时使用独立工作树。Leader 可通过 `show <任务号> --last` 收集各方意见，在实现任务的工作树运行 `check`。若多个工作树都产出了代码，先整合需要的改动，再在最终工作树验收。遇到兼容性或范围取舍，把备选方案、证据和建议交给用户决定。
 
-使用配套 Skill 时，可以直接对 Leader 说「继续这个项目上次的任务，让 agy 实现，你来检查」。Leader 会按项目和指定的 worker 查找活动任务。匹配到一个可续聊的任务就沿用它，有多个候选时会列出供你选择。
+在项目目录里，`start` 和 `fork` 默认使用当前目录，跨项目时用 `-C /path/to/project`。`-a` 是 `--agent` 的简写，也可以写 `antigravity`、`claude-code` 或 `codex-cli`。
+
+### 接着上次的任务做
+
+可以直接对 Leader 说「继续这个项目之前交给 Codex 的任务，先看上次的验收结果，再让它修复失败用例」。自己操作时，先在原项目目录找任务。
+
+```bash
+batonrun status
+batonrun status -a codex
+batonrun show --latest -a codex --last
+batonrun resume --latest -a codex -m "请补上空答复的回归测试"
+```
+
+`status` 列出当前项目的活动任务，`status <任务号>` 查看一个任务的工作目录和会话，`list --all` 查跨项目历史。查询加 `--json`，项目概览返回数组，单任务返回对象。`task_status` 是任务状态，`status` 是最近一轮的结果，`next_action` 和 `hint` 提供下一步建议。
+
+`--latest` 要求项目和 Worker 筛选后只有一个活动任务。匹配多个时，输出最多五个候选及查询命令，JSON 中有 `candidates` 和 `has_more`。改用任务号或唯一前缀即可。遇到正在执行的任务，先用 `watch` 跟踪。`resume --latest` 保留上次 Worker 的只读权限，其余情况默认 `write`。按任务号或原生会话号续聊时默认 `write`，只读复核加 `--permission read-only`。
+
+### 从原生会话开始
 
 对已有的 agy 会话，可以按你希望回信出现的位置选择操作。
 
@@ -90,15 +107,18 @@ Leader 负责规划、编排和验收。需要多名 Worker 时，给每项工�
    ```
    （若希望独立分支隔离改动，加上 `--worktree` 或 `--worktree feat/my-branch`。）
 
-4. **独立验收（查看真实 diff 并运行项目测试）**：
+4. **独立验收**。把示例任务号替换为上一步返回的 `task_id`。
    ```bash
    batonrun show t_xxxxxxxx --diff
    batonrun check t_xxxxxxxx -- pytest -q
    ```
 
-5. **发现问题，续跑同一新会话返工（无需手记新 `thread_id`）**：
+5. **返工与复验**。测试失败时，查看上次命令和输出，把具体问题发回同一会话。
    ```bash
-   batonrun resume t_xxxxxxxx --prompt "单测 test_foo 失败，请修复边界条件..."
+   batonrun show t_xxxxxxxx --check
+   batonrun resume t_xxxxxxxx -m "test_empty_reply 失败，空答复应标记为 no_reply"
+   batonrun show t_xxxxxxxx --diff
+   batonrun check t_xxxxxxxx --repeat
    ```
 
 6. **跨项目查看与收尾**：
@@ -107,7 +127,11 @@ Leader 负责规划、编排和验收。需要多名 Worker 时，给每项工�
    batonrun status t_xxxxxxxx --set done --require-check --note "已复核改动，项目测试通过"
    ```
 
-`show --diff` 比较本轮开始和结束时的工作区内容，新文件和二进制文件也使用 Git 补丁格式。子模块或直接 clone 进项目的嵌套仓库有内部改动时，会列出受影响的仓库，并用 `evidence_status=partial` 说明父仓补丁的覆盖范围。即使嵌套仓库损坏，也会尽量保留父仓其他文件的补丁。worker 成功后若 Git 证据收集失败，结果会保留 worker 的状态、会话和日志，用 `evidence_status=unavailable` 与警告说明原因。
+`show --check` 只读取最近一次独立验收，包含原命令、退出码、日志路径和输出末尾。加 `--json` 可读取参数数组 `command`。确认命令仍适用后，`check --repeat` 在任务工作目录按原参数执行，使用当前环境和本次超时设置。新命令写在 `--` 后面，分隔符后的参数全部交给子进程。
+
+`show --diff` 和 `show --last` 默认取最近一轮 Worker 的补丁和答复，跳过后续的验收。`show --log` 和 `show --stderr` 分别读取最近一轮的标准输出和标准错误。加 `--turn N` 精确指定轮次，例如 `batonrun show t_xxxxxxxx --turn 2 --stderr`。
+
+补丁比较该轮开始和结束时的工作区内容，新文件和二进制文件也使用 Git 补丁格式。子模块或直接 clone 进项目的嵌套仓库有内部改动时，会列出受影响的仓库，并用 `evidence_status=partial` 说明父仓补丁的覆盖范围。即使嵌套仓库损坏，也会尽量保留父仓其他文件的补丁。worker 成功后若 Git 证据收集失败，结果会保留 worker 的状态、会话和日志，用 `evidence_status=unavailable` 与警告说明原因。
 
 ### 长任务和多轮交接
 
@@ -184,7 +208,7 @@ batonrun progress t_00000001 --turn 1 --json --include-timings
 
 ### 错误与恢复
 
-Codex 自行重连并正常结束、返回最终答复时，重连记录进入 warnings。失败的首次 `start/fork` 在命令结果及 `show` 中给出 `recovery`。`kind` 标明可辨认的网络故障或派工前错误，`work_observed` 反映已记录的工具、回复及文件证据。网络断开时，即使工具和 Git 改动计数都为零，也可能已写入被忽略的文件，或已将请求送达上游。
+Codex 自行重连并正常结束、返回最终答复时，重连记录进入 warnings。`start`、`fork` 或 `resume` 轮次失败、中断、超时或没有最终答复时，在命令结果及 `show` 中给出 `recovery`。`kind` 标明原因，`work_observed` 反映已记录的工具、回复及文件证据。网络断开时，即使工具和 Git 改动计数都为零，也可能已写入被忽略的文件，或已将请求送达上游。
 
 先检查日志和工作目录。有已验证的工作会话时，`next_action=inspect_then_resume`，用 `resume <原任务号>` 交代剩余工作。缺少工作会话时，活动任务在首次派工收尾时自动标为 `failed`。确认需要重派后，可另开任务并为 `--task-id-file` 选择新的回执路径。已结束的重复任务可用 `batonrun status <旧任务号> archived --note "已重派至新任务号"` 记录去向。`status` 只更新任务记录。历史失败轮已有后续轮次时，恢复提示会指向后续记录。
 

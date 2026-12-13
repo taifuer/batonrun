@@ -16,7 +16,7 @@ If you are using a BatonRun checkout and the command is missing from PATH, use t
 ## Core Discipline
 
 1. **Read context first (zero extra worker calls)**:
-   - When the user says “continue this project”, run `batonrun tasks --project <PROJECT_DIR> --status active --json`. Add `--agent <WORKER>` when the user names one. Match the request to tasks with an `active_session_id`. If one fits, use its `task_id` for the next turn. If several fit, show their titles, IDs and update times so the user can choose.
+   - When the user says “continue this project”, run `batonrun status -C <PROJECT_DIR> --json`. Add `-a <WORKER>` when the user names one. Match the request to tasks with an `active_session_id`. Watch a running turn. If several tasks fit, show their titles, IDs and update times. Keep the task ID for subsequent turns and pass `--permission read-only` for review work.
    - If there is no tracked match and the user refers to an existing conversation, use `batonrun sessions --project <PROJECT_DIR>` to find its ID. Use `batonrun read <SESSION_ID> --agent <WORKER>` to inspect its history. A request to read the conversation is complete after this step.
    - Inspect key files and test commands in `<PROJECT_DIR>` directly before delegating.
 
@@ -52,11 +52,11 @@ If you are using a BatonRun checkout and the command is missing from PATH, use t
    - Use the requested and effective model/effort fields to answer questions about the current turn. Each effective field carries the native source when available. OpenCode 2.x requires an explicit model to select a variant. For an initial dispatch failure, inspect the logs, workdir and `recovery` advice. Resume a verified child with the same task ID. A transport failure can leave local or remote effects even with zero completed tools and an empty Git diff. If redispatch is appropriate, use a fresh receipt path and archive the superseded task with a note.
 
 4. **Verify objective evidence, never trust self-reports alone**:
-   - Inspect `changed_files`, `diff_stat`, and `batonrun show <TASK_ID> --diff`.
+   - Inspect `changed_files`, `diff_stat`, and `batonrun show <TASK_ID> --diff`. Both `--diff` and `--last` select the latest worker turn even after checks. Add `--turn N` for earlier evidence.
    - Check `evidence_status` and its warnings. A partial Git patch can omit internal submodule changes even if the worker returned a successful result.
    - For an agy turn marked `no_reply`, inspect its warnings and diff. A tool may already have run. Use the same task ID for any follow-up.
    - Run independent checks with `batonrun check <TASK_ID> -- <test-command>` (e.g., `pytest`, `npm test`, `go test ./...`).
-   - If checks fail or code review reveals gaps, send concrete reproduction logs, exact file/line findings, and expected behavior back via `batonrun resume <TASK_ID>`.
+   - Review the last check with `batonrun show <TASK_ID> --check` and use `show <TASK_ID> --turn N --stderr` for diagnostics. Send reproducible findings and expected behavior via `batonrun resume <TASK_ID>`. Inspect the new diff, then use `batonrun check <TASK_ID> --repeat` if the saved command still fits. Set time limits for this run.
 
 5. **Close cleanly**:
    - When the evidence reveals a trade-off or workers disagree, collect their assessments and present the options, evidence and your recommendation. Let the user decide the trade-off before closing the affected work.

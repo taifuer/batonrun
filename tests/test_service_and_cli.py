@@ -236,6 +236,8 @@ class TestServiceAndCLI(unittest.TestCase):
         report = json.loads(result.stdout)
         turn = report["turn"]
         self.assertEqual((turn["status"], turn["exit_code"], turn["summary"]), ("no_reply", 0, ""))
+        self.assertEqual((turn["recovery"]["kind"], turn["recovery"]["next_action"]),
+                         ("no_reply", "inspect_then_resume"))
         self.assertIn("permission_denied", turn["warnings"][0])
         self.assertEqual(turn["changed_files"], ["partial.txt"])
         self.assertTrue(Path(turn["stdout_log"]).is_file())

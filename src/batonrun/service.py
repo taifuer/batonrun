@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 import os
+import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -92,7 +94,7 @@ def _transport_error(diagnostic: str) -> str | None:
 
 
 def recovery_advice(task: TaskRecord, turn: TurnRecord) -> dict[str, Any] | None:
-    if turn.action not in ("start", "fork") or turn.status not in ("error", "interrupted", "timeout"):
+    if turn.action not in ("start", "fork", "resume") or turn.status not in ("error", "interrupted", "timeout", "no_reply"):
         return None
     before_dispatch = turn.evidence_status == "not_started" and turn.summary.startswith("Before worker dispatch:")
     transport = any(_transport_error(error) for error in turn.errors)
@@ -112,12 +114,19 @@ def recovery_advice(task: TaskRecord, turn: TurnRecord) -> dict[str, Any] | None
     elif turn.session_id_after and turn.session_id_after == task.active_session_id:
         reopen = " --reopen" if task.status == "archived" else ""
         action = "inspect_then_resume"
-        hint = f"Inspect the logs and workdir, then continue with batonrun resume {task.task_id}{reopen} -m <prompt>."
+        permission = " --permission read-only" if turn.permission == "read-only" else ""
+        hint = (f"Inspect the logs and workdir, then continue with "
+                f"batonrun resume {task.task_id}{reopen}{permission} -m 'Describe the remaining work'")
+    elif turn.action == "resume":
+        action = "inspect_session"
+        hint = f"Inspect the session and changes with batonrun show {task.task_id} before continuing."
     else:
         action = "inspect_then_redispatch"
         hint = (f"No verified worker session is available. Inspect this turn and its workdir. "
                 f"If a new dispatch is appropriate, run {turn.action} again "
                 "with a fresh receipt path if using --task-id-file.")
+    if kind == "no_reply":
+        hint = "No final reply. Check for completed work and permission prompts. " + hint
     if kind == "transport_error" and not observed:
         hint = "Request delivery is unknown. " + hint
     dispatch = "attempted" if turn.command or fields.get("events_seen") else "unknown"
@@ -215,6 +224,8 @@ class BatonrunService:
         last_turns: int = 20,
         max_chars: int = 12000,
     ) -> SessionTranscript:
+        if not session_id.strip():
+            raise ValueError("Empty session ID. Use 'batonrun sessions -C .' to find a session.")
         if agent and agent != "auto":
             adapter = get_adapter(agent)
             try:
@@ -381,6 +392,7 @@ class BatonrunService:
         checkout: ManagedWorktree | None = None,
         enroll: bool = False,
         relocate_from: str | None = None,
+        expected_turn: int | None = None,
     ) -> ExecutionReport:
         new = action in ("start", "fork") or enroll or relocate_from is not None
         with self._locked_task(task, deadline, lock_wait_sec, new=new) as (task, lock_fd), ExitStack() as guards:
@@ -388,6 +400,8 @@ class BatonrunService:
             if relocate_from is not None:
                 self._guard_unused_enrollment(task, relocate_from, guards)
             if action == "resume":
+                if expected_turn is not None and (task.status != "active" or task.turns_count != expected_turn):
+                    raise RuntimeError(f"Task {task.task_id} changed after --latest selection. Check its status first.")
                 if task.status == "archived" and not reopen:
                     raise RuntimeError(f"Task {task.task_id} is archived. Use --reopen to resume it.")
                 if not task.active_session_id:
@@ -641,6 +655,8 @@ class BatonrunService:
         auto_seed: bool = False,
         task_id_file: Path | None = None,
     ) -> ExecutionReport:
+        if not source_session_id.strip():
+            raise ValueError("Empty --from session ID. Use 'batonrun sessions -C .' to find a session.")
         phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec,
                              max_grace_sec, heartbeat_sec)
         deadline = phases.deadline(timeout_sec, lock_wait_sec, idle_timeout_sec)
@@ -791,12 +807,15 @@ class BatonrunService:
         heartbeat_sec: float = 0,
         reopen: bool = False,
         stream_stderr: bool = False,
+        expected_turn: int | None = None,
     ) -> ExecutionReport:
         phases = PhaseLimits(tool_idle_timeout_sec, reasoning_idle_timeout_sec, grace_on_active_sec,
                              max_grace_sec, heartbeat_sec)
         deadline = phases.deadline(timeout_sec, lock_wait_sec, idle_timeout_sec)
         agent = get_adapter(agent).name if agent else None
         task = self.store.get_task(target)
+        if task is None and (expected_turn is not None or re.fullmatch(r"t_[0-9a-fA-F]{0,8}", target)):
+            raise ValueError(f"Unknown task ID '{target}'. Use 'batonrun list --all' to check the ID.")
         requested_sid = None
         if task is None:
             requested_sid = target
@@ -823,6 +842,7 @@ class BatonrunService:
                     output_schema=output_schema, extra_args=extra_args or [], deadline=deadline,
                     lock_wait_sec=lock_wait_sec, idle_timeout_sec=idle_timeout_sec, phases=phases, reopen=reopen,
                     stream_stderr=stream_stderr, strict_native_fork=False, enroll=enroll, relocate_from=relocate_from,
+                    expected_turn=expected_turn,
                 )
             except SessionAlreadyEnrolled as winner:
                 # The provisional workdir lock has been released. Only first-time
@@ -883,16 +903,26 @@ class BatonrunService:
     def run_check(
         self, task_id: str, command: list[str], *, timeout_sec: float = 600,
         lock_wait_sec: float | None = None, idle_timeout_sec: float = 0, stream_stderr: bool = False,
-        tool_idle_timeout_sec: float | None = None,
+        tool_idle_timeout_sec: float | None = None, repeat: bool = False,
     ) -> TurnRecord:
         deadline = PhaseLimits(tool=tool_idle_timeout_sec).deadline(timeout_sec, lock_wait_sec, idle_timeout_sec)
-        if not command:
-            raise ValueError("Check command cannot be empty")
+        if repeat and command:
+            raise ValueError("Use --repeat alone or provide a new check command after '--'.")
+        if not repeat and (not command or not command[0]):
+            raise ValueError("Provide a check command after '--' or use --repeat to rerun the last check.")
         task = self.store.get_task(task_id)
         if task is None:
             raise KeyError(f"Task not found: {task_id}")
+        previous_turn = task.turns_count
         with self._locked_task(task, deadline, lock_wait_sec) as (task, lock_fd):
-            pending = self._new_turn(task, "check", "check", " ".join(command), task.active_session_id)
+            if repeat:
+                if previous_turn != task.turns_count:
+                    raise RuntimeError(f"Task {task.task_id} changed while waiting. Inspect it before repeating a check.")
+                # Replay the original argument vector without reparsing the displayed command.
+                command = self.store.last_check(task.task_id).command
+                if not (isinstance(command, list) and command and command[0] and all(isinstance(s, str) for s in command)):
+                    raise ValueError(f"Invalid saved command for {task.task_id}. Provide a new check command.")
+            pending = self._new_turn(task, "check", "check", shlex.join(command), task.active_session_id)
             pending.command = command
             with self.store.running_turn(pending) as turn:
                 if stream_stderr:
@@ -979,6 +1009,7 @@ class BatonrunService:
         fields["last_activity"] = activity_preview(fields["last_activity"])
         return {
             "task_id": task.task_id, "task_status": task.status, "active_session_id": task.active_session_id,
+            "agent": task.agent, "action": turn.action if turn else None,
             "turn_number": turn.turn_number if turn else None, "status": turn.status if turn else "not_started",
             "started_at": started_at, "elapsed_sec": elapsed,
             "stdout_log": turn.stdout_log if turn else None, "stderr_log": turn.stderr_log if turn else None,

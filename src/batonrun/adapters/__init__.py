@@ -18,7 +18,7 @@ _ADAPTER_CLASSES: dict[str, type[BaseAdapter]] = {
 }
 
 
-def get_adapter(name: str) -> BaseAdapter:
+def canonical_agent(name: str) -> str:
     key = name.strip().lower()
     aliases = {
         "antigravity": "agy",
@@ -26,7 +26,11 @@ def get_adapter(name: str) -> BaseAdapter:
         "claudecode": "claude",
         "codex-cli": "codex",
     }
-    key = aliases.get(key, key)
+    return aliases.get(key, key)
+
+
+def get_adapter(name: str) -> BaseAdapter:
+    key = canonical_agent(name)
     cls = _ADAPTER_CLASSES.get(key)
     if cls is None:
         raise ValueError(

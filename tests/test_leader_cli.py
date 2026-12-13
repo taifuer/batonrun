@@ -56,11 +56,52 @@ class TestLeaderCLI(unittest.TestCase):
         self.env = dict(os.environ, BATONRUN_HOME=str(self.root / "state"),
                         BATONRUN_CODEX_BIN=str(self.worker), PYTHONIOENCODING="utf-8:strict")
 
-    def cli(self, *args, success=True):
-        proc = subprocess.run([str(CLI), *args], env=self.env, stdout=subprocess.PIPE,
+    def cli(self, *args, success=True, cwd=None):
+        proc = subprocess.run([str(CLI), *args], env=self.env, cwd=cwd, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=15)
         self.assertEqual(proc.returncode == 0, success, (proc.stdout[:800], proc.stderr[:800]))
         return proc.stdout.decode("utf-8")
+
+    def test_review_fix_repeat_and_close_in_the_original_worktree(self):
+        def run(*args, success=True):
+            return self.cli(*args, cwd=self.repo, success=success)
+
+        self.assertEqual(json.loads(run("status", "--json")), [])
+        result = json.loads(run("start", "-a", "Codex-CLI", "-m", "first", "--worktree", "--compact", "--json"))
+        tid = result["task_id"]
+        self.assertEqual(result["project_dir"], str(self.repo))
+        self.assertNotEqual(result["workdir"], str(self.repo))
+        self.assertFalse((self.repo / "received").exists())
+        patch = Path(result["diff_file"]).read_bytes()
+        script = ("import sys, pathlib; print(repr(sys.argv[1:])); "
+                  "sys.exit(0 if pathlib.Path('received').read_text().strip() == 'fixed' else 'missing fix')")
+        args = ["a b", "$HOME", "", "--help", "--json", "--repeat", "--"]
+        command = [sys.executable, "-c", script, *args]
+        failed = json.loads(run("check", "--json", tid, "--timeout", "10", "--", *command, success=False))
+        self.assertEqual(failed["command"], command)
+        self.assertIn("missing fix", run("show", tid, "--stderr"))
+        self.assertIn(repr(args), run("show", tid, "--log"))
+        self.assertIn("--check", run("status"))
+        self.assertEqual(subprocess.check_output([CLI, "show", tid, "--diff"], env=self.env), patch)
+        self.assertIn("No diff", run("show", tid, "--turn", "2", "--diff"))
+        self.assertIn("missing fix", run("show", "--latest", "--check"))
+        run("show", tid, "--turn", "1", "--check", success=False)
+        run("status", tid, "done", "--require-check", success=False)
+        fixed = json.loads(run("resume", "--latest", "-m", "fixed", "--json", "--compact"))
+        self.assertEqual((fixed["turn_number"], fixed["active_session_id"], fixed["workdir"]),
+                         (3, result["active_session_id"], result["workdir"]))
+        self.assertEqual(json.loads(run("show", tid, "--check", "--json")), failed)
+        status = json.loads(run("status", tid[:7], "--json"))
+        self.assertEqual((status["last_check_turn_number"], status["next_action"]), (2, "recheck"))
+        passed = json.loads(run("check", tid, "--repeat", "--json"))
+        self.assertEqual((passed["turn_number"], passed["command"], passed["status"]), (4, command, "ok"))
+        self.assertIn(repr(args), passed["summary"])
+        self.assertIn("--require-check", run("status"))
+        run("status", tid, "done", "--require-check")
+        self.assertEqual(json.loads(run("status", "--json")), [])
+        self.assertEqual(json.loads(run("status", tid, "--json"))["task_status"], "done")
+        run("resume", "--latest", "-m", "closed", success=False)
+        self.assertEqual(json.loads(run("show", tid, "--check", "--turn", "2", "--json")), failed)
 
     def test_compact_output_single_turn_and_non_utf8_round_trip(self):
         output = self.cli("start", "-a", "codex", "-C", str(self.repo), "-m", "交接" * 3600,

@@ -714,6 +714,56 @@ class RunControls(unittest.TestCase):
         self.cli(*base, "--seed-summary", a, expected=1)
         self.cli(*base, "--seed-summary", a, "--seed-max-chars", 33000)
 
+    def test_cli_help_and_invalid_options_do_not_dispatch_or_create_check_turns(self):
+        self.assertIn("Quick start", self.cli().stdout)
+        tid = self.start("first")["task"]["task_id"]
+        for args in ([tid, "--help"], ["--json", tid, "-h"]):
+            self.assertIn("--repeat", self.cli("check", *args).stdout)
+        for args in ([tid, "--typo", "--", "true"], ["--json", tid, "--timeout"], [tid, "--rep"]):
+            self.cli("check", *args, expected=2)
+        for args in ([tid], [tid, "--repeat"], [tid, "--repeat", "--", "true"], ["", "--", "true"]):
+            self.cli("check", *args, expected=1)
+        self.cli("show", tid, "--check", expected=1)
+        self.cli("status", "-C", self.repo, "--set", "done", expected=1)
+        self.cli("status", tid, "--require-check", expected=1)
+        self.cli("resume", "", "-m", "wrong", expected=1)
+        unknown = "t_12345678" if tid != "t_12345678" else "t_87654321"
+        self.cli("resume", unknown, "-C", self.repo, "-a", "codex", "-m", "wrong", expected=1)
+        self.cli("read", "", "-a", "antigravity", expected=1)
+        self.cli("fork", "-C", self.repo, "-a", "codex", "--from", "", "-m", "wrong", expected=1)
+        self.cli("resume", "--latest", "-C", "", "-m", "wrong", expected=1)
+        self.cli("status", tid, "--note", "  ", expected=1)
+        tasks = json.loads(self.cli("status", "-C", self.repo, "--json").stdout)
+        self.assertEqual([(t["task_id"], t["turn_number"]) for t in tasks], [(tid, 1)])
+        self.cli("check", tid, "true", "--help")
+        self.assertEqual(json.loads(self.cli("show", tid, "--check", "--json").stdout)["command"], ["true", "--help"])
+
+    def test_latest_scopes_permissions_and_turn_guard(self):
+        first = self.start("review", "--permission", "readonly")["task"]["task_id"]
+        other = self.root / "other"
+        other.mkdir()
+        self.cli("start", "-a", "codex", "-C", other, "-m", "unrelated")
+        self.cli("check", first, "--", "true")
+        progress = json.loads(self.cli("progress", first, "--json").stdout)
+        self.assertEqual((progress["agent"], progress["action"]), ("codex", "check"))
+        args = ["resume", "--latest", "-C", self.repo, "-a", "CODEX", "--json", "--compact"]
+        reply = json.loads(self.cli(*args, "-m", "truncated", expected=1).stdout)
+        self.assertEqual((reply["task_id"], reply["permission"]), (first, "read-only"))
+        self.assertIn("--permission read-only", reply["recovery"]["hint"])
+        service = BatonrunService(StateStore(self.home))
+        with self.assertRaisesRegex(RuntimeError, "changed after --latest"):
+            service.resume_task(first, expected_turn=2, prompt="wrong")
+        second = self.start("other review")["task"]["task_id"]
+        choices = json.loads(self.cli(*args, "-m", "ambiguous", expected=1).stdout)
+        self.assertEqual({t["task_id"] for t in choices["candidates"]}, {first, second})
+        self.assertFalse(choices["has_more"])
+        self.assertNotIn("unrelated", choices["error"])
+        self.assertEqual(service.store.get_task(first).turns_count, 3)
+        self.assertEqual(service.store.get_task(second).turns_count, 1)
+        self.cli("status", second, "done")
+        updated = json.loads(self.cli(*args, "-m", "fix", "--permission", "write").stdout)
+        self.assertEqual((updated["permission"], updated["turn_number"]), ("write", 4))
+
     def test_scoped_latest_list_and_timing_channels(self):
         first = self.start("first")["task"]["task_id"]
         other = self.root / "other"
@@ -753,6 +803,9 @@ class RunControls(unittest.TestCase):
             self.cli(*latest, "--turn", 1, expected=1)
             self.cli(*latest, "-a", "agy", expected=1)
             with service.store.running_turn(service._new_turn(b, "check", "check", "true", b.active_session_id)) as checking:
+                self.assertIn(f"batonrun watch {second}", self.cli("status", "-C", self.repo).stdout)
+                busy = self.cli("resume", "--latest", "-C", self.repo, "-m", "wait", expected=1)
+                self.assertIn(f"batonrun watch {second}", busy.stderr)
                 self.assertEqual({row["task_id"] for row in json.loads(self.cli("list", "--running", "--json").stdout)},
                                  {first, second})
                 error = json.loads(self.cli(*latest, expected=1).stdout)["error"]

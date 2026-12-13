@@ -159,6 +159,7 @@ class TurnInfo:
     seed_source: str | None = None
     seed_summary_chars: int | None = None
     seed_summary_truncated: bool | None = None
+    action: str | None = None
 
 
 @dataclass
@@ -267,3 +268,4 @@ class TaskListItem(TaskRecord):
     last_worker_turn_number: int | None
     effective_effort: str | None
     permission: str | None
+    last_check_turn_number: int | None = None

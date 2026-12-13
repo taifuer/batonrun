@@ -398,6 +398,8 @@ class StateStore:
         conn.execute(f"INSERT INTO tasks ({columns}) VALUES ({names})", values)
 
     def _task(self, conn: sqlite3.Connection, task_id: str) -> TaskRecord | None:
+        if not task_id.strip():
+            raise ValueError("Empty task ID. Use 'batonrun status' to find a task.")
         if not conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone():
             rows = conn.execute("SELECT task_id FROM tasks WHERE instr(task_id, ?) = 1 LIMIT 2",
                                 (task_id,)).fetchall()
@@ -418,7 +420,7 @@ class StateStore:
             task = self._task(conn, target)
             if task is None:
                 raise KeyError(f"Task not found: {target}")
-            row = conn.execute("""SELECT task_id, turn_number, agent, CASE WHEN agent='agy' AND status='ok'
+            row = conn.execute("""SELECT task_id, turn_number, action, agent, CASE WHEN agent='agy' AND status='ok'
                 AND evidence_status='unknown' AND trim(summary)='' THEN 'no_reply' ELSE status END AS status,
                 stdout_log, stderr_log, created_at, duration_sec, evidence_status, timeout_reason, model_json,
                 permission, fork_mode, seed_source, seed_summary_chars, seed_summary_truncated FROM turns
@@ -505,12 +507,16 @@ class StateStore:
         status: str | None = "active",
         limit: int = 50,
         running: bool = False,
+        task_id: str | None = None,
     ) -> list[TaskListItem]:
         if not self.db_path.exists():
             return []
         clauses: list[str] = []
         params: list[Any] = []
         norm = str(Path(project_dir).expanduser().resolve()) if project_dir else None
+        if task_id is not None:
+            clauses.append("t.task_id = ?")
+            params.append(task_id)
         if norm is not None:
             clauses.append("t.project_dir = ?")
             params.append(_db_path(norm))
@@ -528,19 +534,33 @@ class StateStore:
             CASE WHEN r.agent='agy' AND r.status='ok' AND r.evidence_status='unknown' AND trim(r.summary)=''
                  THEN 'no_reply' ELSE r.status END AS last_turn_status,
             CASE WHEN r.status!='running' THEN r.duration_sec END AS last_duration_sec,
-            w.turn_number AS last_worker_turn_number, w.model_json, w.permission
+            w.turn_number AS last_worker_turn_number, w.model_json, w.permission,
+            CASE WHEN r.action='check' THEN r.turn_number ELSE (
+                SELECT turn_number FROM turns WHERE task_id=t.task_id AND action='check'
+                ORDER BY turn_number DESC LIMIT 1
+            ) END AS last_check_turn_number
             FROM tasks t LEFT JOIN turns r ON r.task_id=t.task_id AND r.turn_number=t.turns_count
             LEFT JOIN turns w ON w.id=CASE WHEN r.action!='check' THEN r.id ELSE (
                 SELECT id FROM turns WHERE task_id=t.task_id AND action!='check' ORDER BY turn_number DESC LIMIT 1
             ) END {where} ORDER BY t.updated_at DESC, t.task_id LIMIT ?"""
         params.append(limit)
         with self._connect() as conn:
-            self._recover_interrupted(conn, project=norm, task_agent=agent)
+            self._recover_interrupted(conn, task_id=task_id, project=norm, task_agent=agent)
             rows = conn.execute(sql, params).fetchall()
         return [TaskListItem(**vars(self._row_to_task(r)), last_turn_action=r["last_turn_action"],
                              last_turn_status=r["last_turn_status"], last_duration_sec=r["last_duration_sec"],
                              last_worker_turn_number=r["last_worker_turn_number"], permission=r["permission"],
+                             last_check_turn_number=r["last_check_turn_number"],
                              effective_effort=json.loads(r["model_json"] or "{}").get("effective_effort")) for r in rows]
+
+    def last_check(self, task_id: str) -> TurnRecord:
+        """Select the same independent check for review and for replay."""
+        with self._connect() as conn:
+            row = conn.execute("""SELECT * FROM turns
+                WHERE task_id=? AND action='check' ORDER BY turn_number DESC LIMIT 1""", (task_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"No check for {task_id}. Run 'batonrun check {task_id} -- COMMAND' first.")
+        return self._row_to_turn(row)
 
     def update_task(
         self,
