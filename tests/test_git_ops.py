@@ -50,6 +50,8 @@ class TestGitOps(unittest.TestCase):
         self.assertEqual(ev.changed_files, ["base.txt", "worker_new.py"])
         self.assertIn("untouched.txt", ev.all_dirty_files)
         self.assertIn("user_note.txt", ev.all_dirty_files)
+        self.assertEqual(ev.untracked_count, 2)
+        self.assertFalse(ev.working_tree_clean)
         self.assertTrue(diff_out.is_file())
         diff_text = diff_out.read_text(encoding="utf-8")
         self.assertIn("v2 by worker", diff_text)
@@ -63,6 +65,37 @@ class TestGitOps(unittest.TestCase):
         self.assertEqual(noop.diff_stat, "")
         self.assertIsNone(noop.diff_file)
         self.assertFalse((self.root / "noop.diff").exists())
+
+    def test_git_receipt_counts_newly_reachable_history_and_bounds_previews(self):
+        with capture_snapshot(self.repo) as before:
+            _git(self.repo, "switch", "-c", "topic")
+            for index in range(7):
+                _git(self.repo, "commit", "--allow-empty", "-m", f"step {index} " + "x"*150)
+            result = collect_evidence(before, self.repo)
+        self.assertEqual(result.head_change, "fast_forward")
+        self.assertNotEqual(result.branch_before, result.branch)
+        self.assertEqual((result.commit_count, len(result.commits_created)), (7, 5))
+        self.assertEqual(result.commits_created[0]["hash"], result.head_after)
+        self.assertEqual(len(result.commits_created[0]["subject"]), 120)
+        with capture_snapshot(self.repo) as before:
+            _git(self.repo, "switch", "--detach", result.head_before)
+            _git(self.repo, "commit", "--allow-empty", "-m", "alternate")
+            result = collect_evidence(before, self.repo)
+        self.assertEqual(result.head_change, "non_fast_forward")
+        self.assertEqual(result.commit_count, 1)
+        self.assertEqual(result.commits_created[0]["subject"], "alternate")
+
+    def test_receipt_initial_commit(self):
+        repo = self.root / "unborn"
+        repo.mkdir()
+        _git(repo, "init")
+        with capture_snapshot(repo) as before:
+            _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "--allow-empty", "-m", "initial")
+            receipt = collect_evidence(before, repo)
+        self.assertEqual((receipt.head_change, receipt.commit_count), ("initial", 1))
+        self.assertIsNone(receipt.head_before)
+        self.assertTrue(receipt.working_tree_clean)
 
     def test_patch_uses_dirty_content_even_if_worker_commits(self) -> None:
         file = self.repo / "base.txt"

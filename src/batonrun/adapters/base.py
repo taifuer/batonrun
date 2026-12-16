@@ -104,6 +104,8 @@ class OutputParser:
         self.last_tool_completed_at: float | None = None
         self.last_tool_success: bool | None = None
         self.reconnect_count = 0
+        self.rollout_activity: dict[str, Any] = {}
+        self.result_reason: str | None = None
         self._showing_message = False
 
     def report_model(self, source: str, model: object = None, effort: object = None) -> None:

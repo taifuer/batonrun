@@ -94,6 +94,15 @@ def _rollout_message(row: dict[str, Any]) -> SessionMessage | None:
     return SessionMessage(role=role, text=text, timestamp=row.get("timestamp"), phase=phase) if text else None
 
 
+def loopback_error(text: str) -> bool:
+    for line in text.lower().splitlines():
+        if (any(token in line for token in ("eperm", "eacces", "operation not permitted", "permission denied"))
+                and any(token in line for token in ("127.0.0.1", "localhost", "::1"))
+                and ("bind" in line or "listen" in line)):
+            return True
+    return False
+
+
 class CodexOutput(OutputParser):
     _retry = re.compile(r"^Reconnecting(?:\.{3}|…)\s*(\d+)\s*/\s*(\d+)\b", re.I)
 
@@ -109,6 +118,7 @@ class CodexOutput(OutputParser):
         self._signature: tuple[int, int, int] | None = None
         self._native_turn: str | None = None
         self.completed = False
+        self.loopback_denied = False
         self._retry_counts = {"stdout": Counter(), "stderr": Counter()}
         self._retry_messages: dict[str, None] = {}
 
@@ -119,8 +129,6 @@ class CodexOutput(OutputParser):
         if self._session_root is None or not sid or not _ROLLOUT_ID.fullmatch(sid):
             return
         settings = self.parsed.model_settings
-        if settings.effective_model and settings.effective_effort:
-            return
         now = time.monotonic()
         if not final and now < self._next_probe:
             return
@@ -136,7 +144,17 @@ class CodexOutput(OutputParser):
                 signature = (st.st_ino, st.st_size, st.st_mtime_ns)
                 if self._signature == signature:
                     return
+                previous = self._signature
                 self._signature = signature
+                if (self.rollout_activity and previous and previous[0] == st.st_ino
+                        and 0 <= st.st_size - previous[1] <= 1024 * 1024):
+                    # A different client can start another turn on this thread. Re-verify
+                    # if the append crosses a task boundary, including a split record.
+                    stream.seek(max(0, previous[1] - 32))
+                    if b'"task_started"' not in stream.read(st.st_size - stream.tell()):
+                        self._record_activity(st)
+                        return
+                self.rollout_activity.clear()
                 offset = max(0, st.st_size - 1024 * 1024)
                 stream.seek(max(0, offset - 1))
                 data = stream.read(1024 * 1024 + 1)
@@ -144,11 +162,16 @@ class CodexOutput(OutputParser):
                 data = data.partition(b"\n")[2]
             context = self._matched_context(data)
             if context:
+                self._record_activity(st)
                 self.report_model("codex.rollout.turn_context",
                                   context.get("model") if not settings.effective_model else None,
                                   context.get("effort") if not settings.effective_effort else None)
         except (OSError, ValueError, RecursionError, OverflowError):
             return  # Optional telemetry cannot prevent dispatch or a successful turn.
+
+    def _record_activity(self, st: os.stat_result) -> None:
+        self.rollout_activity = dict(rollout_bytes=st.st_size,
+                                     rollout_updated_at=datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat())
 
     def _matched_context(self, data: bytes) -> dict | None:
         turn_id, context, matched_prompt = None, None, False
@@ -206,6 +229,8 @@ class CodexOutput(OutputParser):
     def event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
         if kind == "turn.started":
+            self._signature = None
+            self.rollout_activity.clear()
             turn_id = event.get("turn_id")
             self._native_turn = turn_id if isinstance(turn_id, str) else None
             self.report_model("codex.turn.started", event.get("model"), event.get("reasoning_effort") or event.get("effort"))
@@ -222,6 +247,9 @@ class CodexOutput(OutputParser):
         elif kind == "thread.started":
             sid = event.get("thread_id") or event.get("session_id")
             if isinstance(sid, str) and sid.strip():
+                if sid.strip() != self.parsed.session_id:
+                    self._rollout = self._signature = None
+                    self.rollout_activity.clear()
                 self.parsed.session_id = sid.strip()
         elif kind in ("item.started", "item.updated", "item.completed"):
             item = event.get("item")
@@ -246,6 +274,10 @@ class CodexOutput(OutputParser):
                 status, code = item.get("status"), item.get("exit_code")
                 success = None
                 result = item.get("result")
+                if item_type == "command_execution" and kind == "item.completed":
+                    output = item.get("aggregated_output")
+                    if isinstance(output, str) and loopback_error(output):
+                        self.loopback_denied = True
                 if (item.get("error") or (isinstance(result, dict) and result.get("isError"))
                         or status in ("failed", "error", "declined", "cancelled", "canceled")):
                     success = False
@@ -267,12 +299,17 @@ class CodexOutput(OutputParser):
             message = str(error or event.get("message") or event)
             if kind == "turn.failed" or not self._record_retry(message, "stdout"):
                 self.parsed.errors.append(message)
+                self.result_reason = "provider_error"
 
     def classify_exit(self, successful_exit: bool) -> None:
-        recovered = successful_exit and self.completed and self.final_reply_seen and not self.parsed.errors
-        diagnostics = self.parsed.warnings if recovered else self.parsed.errors
-        diagnostics.extend(self._retry_messages)
-        if not self.completed and not self.final_reply_seen:
+        if successful_exit and self.completed and not self.parsed.errors:
+            self.parsed.warnings.extend(self._retry_messages)
+            if not self.final_reply_seen:
+                self.result_reason = "no_reply"
+            return
+        self.parsed.errors.extend(self._retry_messages)
+        if not self.completed and (not self.final_reply_seen or self._retry_messages):
+            self.result_reason = self.result_reason or "incomplete"
             self.parsed.errors.append("Codex stream ended before turn.completed or a confirmed final reply.")
 
     def finish_reply(self, stderr: str, stderr_log: Path | None, last_message_file: Path | None) -> None:

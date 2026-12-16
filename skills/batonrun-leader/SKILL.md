@@ -26,6 +26,8 @@ If you are using a BatonRun checkout and the command is missing from PATH, use t
 
 3. **Dispatch cleanly via `batonrun`**:
    - For multiple workers, assign each a concrete deliverable with its own tracked task. Record each worker's task ID. Use separate worktrees for parallel edits and verify the combined changes in the worktree that contains them.
+   - For release batches, use the same `--group NAME` on each start or fork. Use `tasks -C . --group NAME --state awaiting_review` for pending reviews and `tasks -C . --group NAME --summary` for cumulative counts and duration. Close each batch after acceptance.
+   - Set process options directly when appropriate, for example `--env GOMAXPROCS=2 --nice 10 --isolated-tmpdir /var/tmp`. Use non-secret values only. Supply the options again on resume and on each check, including `--repeat`.
    - **Reply in the user's original conversation** when requested. Use `batonrun resume <SESSION_ID> --agent <WORKER> --project <PROJECT_DIR> --prompt-file review.md --json` on first use. Both the prompt and the worker's reply become part of that conversation, including in `--permission read-only` mode. Let one client at a time send turns to a shared conversation.
    - **Fork once for independent work** when the user wants a separate worker conversation:
      ```bash
@@ -48,19 +50,23 @@ If you are using a BatonRun checkout and the command is missing from PATH, use t
    - For a long dispatch, use `watch <TASK_ID> --turn N --interval 600 --jsonl` in a second process, or add `--heartbeat-sec 600` to the dispatch to receive JSON lines on stderr. Watch emits an initial snapshot and stops as soon as the pinned turn finishes, even when the task stays active. Stop any associated host timer at that point.
    - If the user needs periodic chat updates and the host supports scheduled wakeups, bind the timer to the task and turn. Read `last_agent_message`, its timestamp and `recent_activities`. When the message is null, report the observed activity and elapsed time. With a 600-second reporting interval, review outstanding work and the time budget when `remaining_sec < 900`. Assign one Leader to extend the explicit turn if needed. The `near_timeout` flag covers only the final 90 seconds.
    - Set total and idle limits for the expected work. A tool redirecting test output can stay quiet for minutes. For a 45–55 minute implementation an example is `--timeout 4200 --tool-idle-timeout 900 --reasoning-idle-timeout 0`. Heartbeats use the wrapper's clock. Only worker output resets its idle timer.
+   - Watch and heartbeats report `timeout_alert` early, even between scheduled samples. Check `near_timeout_reason`, `idle_remaining_sec` and `remaining_sec`. Increase the relevant phase limit if warranted. A total extension alone leaves idle limits in effect. Changes in Codex `rollout_bytes` and `rollout_updated_at` are supporting evidence only.
    - For separate implementation work, repeat `--seed-summary FILE` for each reviewed report in handoff order. Their combined budget is 32,000 characters, including headings. `--auto-seed` uses the latest worker reply and target Git history with its own 12,000-character default. Check agy's history source after a rewind.
    - Use the requested and effective model/effort fields to answer questions about the current turn. Each effective field carries the native source when available. OpenCode 2.x requires an explicit model to select a variant. For an initial dispatch failure, inspect the logs, workdir and `recovery` advice. Resume a verified child with the same task ID. A transport failure can leave local or remote effects even with zero completed tools and an empty Git diff. If redispatch is appropriate, use a fresh receipt path and archive the superseded task with a note.
 
 4. **Verify objective evidence, never trust self-reports alone**:
    - Inspect `changed_files`, `diff_stat`, and `batonrun show <TASK_ID> --diff`. Both `--diff` and `--last` select the latest worker turn even after checks. Add `--turn N` for earlier evidence.
    - Check `evidence_status` and its warnings. A partial Git patch can omit internal submodule changes even if the worker returned a successful result.
-   - For an agy turn marked `no_reply`, inspect its warnings and diff. A tool may already have run. Use the same task ID for any follow-up.
+   - For `no_reply`, `result_reason=incomplete`, interruption or timeout, inspect `status <TASK_ID> --dirty-check`, the logs and any reply before deciding whether to resume. A tool may already have run. Keep current changes separate from the original turn's evidence.
+   - Inspect `head_before`, `head_after`, `commit_count` and `working_tree_clean` in the compact receipt. The commit range tracks newly reachable history. Verify authorship or push status separately when required.
+   - If Codex write mode reports a local listener permission error, review the HTTP tests and run an independent check where local binding is permitted. Keep worker permissions scoped to the task.
    - Run independent checks with `batonrun check <TASK_ID> -- <test-command>` (e.g., `pytest`, `npm test`, `go test ./...`).
    - Review the last check with `batonrun show <TASK_ID> --check` and use `show <TASK_ID> --turn N --stderr` for diagnostics. Send reproducible findings and expected behavior via `batonrun resume <TASK_ID>`. Inspect the new diff, then use `batonrun check <TASK_ID> --repeat` if the saved command still fits. Set time limits for this run.
 
 5. **Close cleanly**:
    - When the evidence reveals a trade-off or workers disagree, collect their assessments and present the options, evidence and your recommendation. Let the user decide the trade-off before closing the affected work.
    - When verified, summarize changed files, verification command results, and the `task_id` / `active_session_id` for the user.
+   - In local CLI reports, use absolute local paths with optional line numbers. Ask workers to use the same format for artifacts. Preserve their raw replies and avoid `sandbox:` links in terminal summaries.
    - After an independent check, use `batonrun status <TASK_ID> --set done --require-check --note "Verified ..."`. This requires the latest turn to be a passing check. For manual acceptance, record the evidence with `--set done --note`.
 
 ## Example dispatches

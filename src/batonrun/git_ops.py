@@ -243,7 +243,7 @@ def _diff_submodules(
     return changed, warnings
 
 
-def _dirty_files(root: Path, broken_direct: list[str]) -> tuple[list[str], str | None]:
+def _worktree_status(root: Path, broken_direct: list[str]) -> tuple[dict[str, list[str]], str | None]:
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     base_args = ["status", "--porcelain=v1", "--no-renames", "-z", "-uall"]
     warning = None
@@ -253,9 +253,63 @@ def _dirty_files(root: Path, broken_direct: list[str]) -> tuple[list[str], str |
     except RuntimeError as exc:
         raw = _git_output(root, [*base_args, "--ignore-submodules=all"], env)
         warning = f"Git status omitted submodule details: {exc}"
-    dirty = {os.fsdecode(e[3:]) for e in raw.split(b"\0") if e}
-    dirty.update(broken_direct)
-    return sorted(dirty), warning
+    entries = {"staged": [], "unstaged": [], "untracked": [], "unverified": sorted(broken_direct)}
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        path = os.fsdecode(entry[3:])
+        if entry.startswith(b"??"):
+            entries["untracked"].append(path)
+        else:
+            if entry[:1] != b" ":
+                entries["staged"].append(path)
+            if entry[1:2] != b" ":
+                entries["unstaged"].append(path)
+    return entries, warning
+
+
+def inspect_worktree(workdir: Path) -> dict:
+    """Live status, kept separate from the evidence captured on worker exit."""
+    try:
+        if not workdir.is_dir():
+            return {"status": "missing", "working_tree_clean": None}
+        root = git_repo_root(workdir)
+        if root is None:
+            return {"status": "not_applicable", "working_tree_clean": None}
+        entries, warning = _worktree_status(root, [])
+        return dict(status="partial" if warning else "complete", root=str(root), warning=warning,
+                    working_tree_clean=None if warning else not any(entries.values()), **entries)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return {"status": "unavailable", "working_tree_clean": None, "warning": str(exc)}
+
+
+def _commit_range(root: Path, evidence: GitEvidence) -> None:
+    """Compare reachability, without attributing commits or contacting a remote."""
+    before, after = evidence.head_before, evidence.head_after
+    if before == after:
+        evidence.head_change = "unchanged" if after else "unborn"
+        evidence.commit_count, evidence.commits_created = 0, []
+        return
+    if not after:
+        evidence.head_change = "removed"
+        return
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    if before:
+        raw = _git_output(root, ["rev-list", "--left-right", "--count", f"{before}...{after}", "--"], env)
+        removed, added = map(int, raw.split())
+        evidence.head_change = "non_fast_forward" if removed else "fast_forward"
+    else:
+        added = int(_git_output(root, ["rev-list", "--count", after, "--"], env))
+        evidence.head_change = "initial"
+    revisions = f"{before}..{after}" if before else after
+    preview = []
+    if added:
+        raw = _git_output(root, ["log", "--no-notes", "--no-show-signature", "-5", "-z",
+                                 "--format=%H%x00%s", revisions, "--"], env)
+        parts = raw.removesuffix(b"\0").split(b"\0")
+        for oid, subject in zip(parts[::2], parts[1::2]):
+            preview.append({"hash": oid.decode("ascii"), "subject": subject.decode("utf-8", "replace")[:120]})
+    evidence.commit_count, evidence.commits_created = added, preview
 
 
 def capture_snapshot(workdir: Path) -> RepoSnapshot:
@@ -299,7 +353,8 @@ def collect_evidence(
 
     after_submodules, broken_direct = _capture_submodules(root)
 
-    dirty, status_warning = _dirty_files(root, broken_direct)
+    entries, status_warning = _worktree_status(root, broken_direct)
+    dirty = sorted(set().union(*entries.values()))
     env = _snapshot_env(root, Path(before.scratch.name))
     after_tree = _write_worktree(root, env, exclude=broken_direct)
     head = _run_git(root, ["rev-parse", "--verify", "HEAD"])
@@ -307,10 +362,18 @@ def collect_evidence(
     evidence = GitEvidence(
         is_git_repo=True,
         head_before=before.head,
+        branch_before=before.branch,
         head_after=head.stdout.strip() if not head.returncode else None,
         branch=branch.stdout.strip() if not branch.returncode else None,
         all_dirty_files=dirty,
+        working_tree_clean=None if status_warning or broken_direct else not dirty,
+        untracked_count=None if status_warning or broken_direct else len(entries["untracked"]),
     )
+    try:
+        _commit_range(root, evidence)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        evidence.evidence_status = "partial"
+        evidence.warnings.append(f"Could not compare Git commits: {exc}")
     if status_warning:
         evidence.evidence_status = "partial"
         evidence.warnings.append(status_warning)

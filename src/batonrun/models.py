@@ -1,13 +1,15 @@
 """Core data models for batonrun."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 
 PERMISSION_MODES = ("read-only", "write", "auto", "yolo")
 TASK_STATUSES = ("active", "done", "archived", "failed")
+WORKFLOW_STATES = ("not_started", "running", "awaiting_review", "interrupted", "needs_attention",
+                   "done", "archived", "failed")
 MANUAL_SEED_CHARS = 32_000
 AUTO_SEED_CHARS = 12_000
 
@@ -123,18 +125,32 @@ class ParsedOutput:
     model_settings: ModelSettings = field(default_factory=ModelSettings)
 
 
-@dataclass
-class GitEvidence:
-    is_git_repo: bool = False
+@dataclass(kw_only=True)
+class GitReceipt:
+    """Bounded historical metadata. Unknown values stay null, including on old turns."""
     head_before: str | None = None
     head_after: str | None = None
+    branch_before: str | None = None
     branch: str | None = None
+    head_change: str | None = None
+    commit_count: int | None = None
+    commits_created: list[dict[str, str]] | None = None
+    working_tree_clean: bool | None = None
+    untracked_count: int | None = None
+
+
+@dataclass
+class GitEvidence(GitReceipt):
+    is_git_repo: bool = False
     changed_files: list[str] = field(default_factory=list)
     all_dirty_files: list[str] = field(default_factory=list)
     diff_stat: str = ""
     diff_file: str | None = None
     evidence_status: str = "complete"
     warnings: list[str] = field(default_factory=list)
+
+    def receipt(self) -> GitReceipt:
+        return GitReceipt(**{f.name: getattr(self, f.name) for f in fields(GitReceipt)})
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -160,6 +176,7 @@ class TurnInfo:
     seed_summary_chars: int | None = None
     seed_summary_truncated: bool | None = None
     action: str | None = None
+    result_reason: str | None = None
 
 
 @dataclass
@@ -194,6 +211,10 @@ class TurnRecord:
     seed_source: str | None = None
     seed_summary_chars: int | None = None
     seed_summary_truncated: bool | None = None
+    git: GitReceipt = field(default_factory=GitReceipt)
+    tools_completed: int | None = None
+    reconnect_count: int | None = None
+    result_reason: str | None = None
 
     def __post_init__(self) -> None:
         # Also recognize older agy turns stored as successful with no recorded reply.
@@ -255,6 +276,7 @@ class TaskRecord:
     notes: str
     created_at: str
     updated_at: str
+    group: str | None = field(default=None, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -262,6 +284,7 @@ class TaskRecord:
 
 @dataclass
 class TaskListItem(TaskRecord):
+    workflow_state: str
     last_turn_action: str | None
     last_turn_status: str | None
     last_duration_sec: float | None

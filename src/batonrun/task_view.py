@@ -8,12 +8,16 @@ from batonrun.models import TaskListItem
 from batonrun.state import StateStore
 
 
-def _next_step(task: TaskListItem) -> tuple[str, str]:
+def _next_step(task: TaskListItem, *, inspected: bool = False) -> tuple[str, str]:
     tid = task.task_id
     if task.last_turn_status == "running":
         return "watch", f"batonrun watch {tid} --turn {task.turns_count}"
     if task.status in ("done", "archived"):
         return "closed", ""
+    if task.last_turn_status in ("interrupted", "timeout"):
+        if inspected:
+            return "inspect", f"Review logs with batonrun show {tid} --log before continuing."
+        return "inspect", f"batonrun status {tid} --dirty-check"
     if task.last_turn_action == "check":
         if task.last_turn_status == "ok":
             return "confirm", f"After approval: batonrun status {tid} done --require-check"
@@ -27,10 +31,11 @@ def _next_step(task: TaskListItem) -> tuple[str, str]:
     return "review", f"batonrun show {tid} --diff"
 
 
-def overview(task: TaskListItem) -> dict[str, Any]:
-    action, hint = _next_step(task)
+def overview(task: TaskListItem, *, inspected: bool = False) -> dict[str, Any]:
+    action, hint = _next_step(task, inspected=inspected)
     return {
         "task_id": task.task_id, "title": task.title, "agent": task.agent, "task_status": task.status,
+        "group": task.group, "workflow_state": task.workflow_state,
         "project_dir": task.project_dir, "workdir": task.workdir, "active_session_id": task.active_session_id,
         "turn_number": task.turns_count, "action": task.last_turn_action, "status": task.last_turn_status,
         "last_worker_turn_number": task.last_worker_turn_number, "last_check_turn_number": task.last_check_turn_number,
@@ -46,15 +51,18 @@ def _short_title(task: TaskListItem) -> str:
 def status_line(task: TaskListItem) -> str:
     latest = (f"#{task.turns_count} {task.last_turn_action} {task.last_turn_status}"
               if task.last_turn_action else "not started")
-    return f"{task.task_id}  {task.agent}  [{task.status}]  {latest}  {_short_title(task)}"
+    group = f"  group={task.group}" if task.group else ""
+    return f"{task.task_id}  {task.agent}  [{task.workflow_state}]  {latest}{group}  {_short_title(task)}"
 
 
 class TaskSelectionError(ValueError):
     """Include a bounded choice list in both human and machine-readable errors."""
 
-    def __init__(self, tasks: list[TaskListItem], scope: str, agent: str | None, running: bool):
+    def __init__(self, tasks: list[TaskListItem], scope: str, agent: str | None, running: bool, group: str | None):
         state = "running" if running else "active"
         filters = ["-C", scope] + (["-a", agent] if agent else [])
+        if group:
+            filters.extend(["--group", group])
         if running:
             filters.append("--running")
         elif not tasks:
@@ -74,9 +82,10 @@ class TaskSelectionError(ValueError):
         super().__init__(f"{message}\nTry: {command}")
 
 
-def select_task(store: StateStore, scope: str, agent: str | None, *, running: bool = False) -> TaskListItem:
+def select_task(store: StateStore, scope: str, agent: str | None, *, running: bool = False,
+                group: str | None = None) -> TaskListItem:
     matches = store.list_tasks(project_dir=scope, agent=agent, limit=6, running=running,
-                               status="all" if running else "active")
+                               status="all" if running else "active", group=group)
     if len(matches) != 1:
-        raise TaskSelectionError(matches, scope, agent, running)
+        raise TaskSelectionError(matches, scope, agent, running, group)
     return matches[0]

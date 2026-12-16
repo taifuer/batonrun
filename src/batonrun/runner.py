@@ -6,10 +6,13 @@ import contextlib
 import fcntl
 import hashlib
 import os
+import re
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +20,44 @@ from typing import TYPE_CHECKING, Callable, Iterator
 
 if TYPE_CHECKING:
     from batonrun.control import TurnControl
+
+
+@dataclass(frozen=True)
+class ProcessOptions:
+    """Per-launch options only. Do not include environment values in recorded argv."""
+    env: tuple[str, ...] = ()
+    tmp_base: Path | None = None
+    nice: int = 0
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.nice <= 19:
+            raise ValueError("--nice must be between 0 and 19.")
+        for pair in self.env:
+            name, separator, value = pair.partition("=")
+            if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or "\0" in value:
+                raise ValueError("Use --env NAME=VALUE with a valid environment variable name.")
+            if self.tmp_base and name in ("TMPDIR", "TEMP", "TMP"):
+                raise ValueError("--isolated-tmpdir sets TMPDIR, TEMP and TMP. Omit these --env entries.")
+        if self.tmp_base is not None and not self.tmp_base.is_dir():
+            raise ValueError(f"Temporary directory base does not exist: {self.tmp_base}")
+
+    def environment(self, stack: contextlib.ExitStack) -> tuple[dict[str, str], int]:
+        values = dict(pair.split("=", 1) for pair in self.env)
+        tmp_fd = -1
+        if self.tmp_base is not None:
+            directory = tempfile.mkdtemp(prefix="batonrun-", dir=str(self.tmp_base.resolve()))
+            tmp_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, tmp_fd)
+            stack.callback(_cleanup_tmp, directory, tmp_fd)
+            values.update(TMPDIR=directory, TEMP=directory, TMP=directory)
+        return values, tmp_fd
+
+
+def _cleanup_tmp(directory: str, tmp_fd: int) -> None:
+    # Never sweep the base, a renamed replacement or an inherited TMPDIR.
+    with contextlib.suppress(OSError):
+        if tmp_fd >= 0 and os.path.samestat(os.fstat(tmp_fd), os.lstat(directory)):
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 @dataclass
@@ -90,7 +131,7 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
-def _guard_worker(parent_pipe: int, argv: list[str]) -> int:
+def _guard_worker(parent_pipe: int, nice: int, tmp_fd: int, argv: list[str]) -> int:
     """Hold the workdir lock across worker execution, even if the caller is SIGKILLed."""
     with selectors.DefaultSelector() as selector:
         notify_read, notify_write = os.pipe()
@@ -100,6 +141,8 @@ def _guard_worker(parent_pipe: int, argv: list[str]) -> int:
         selector.register(notify_read, selectors.EVENT_READ)
         selector.register(parent_pipe, selectors.EVENT_READ)
         try:
+            if nice:
+                os.nice(nice)
             worker = subprocess.Popen(argv)  # Only stdio passes into the native CLI.
         except OSError as exc:
             print(f"Could not launch {argv[0]}: {exc}", file=sys.stderr, flush=True)
@@ -116,6 +159,9 @@ def _guard_worker(parent_pipe: int, argv: list[str]) -> int:
                     worker.wait(timeout=0.4)
                 except subprocess.TimeoutExpired:
                     pass
+                else:
+                    if tmp_fd >= 0:
+                        _cleanup_tmp(os.environ["TMPDIR"], tmp_fd)
                 os.killpg(os.getpgrp(), signal.SIGKILL)
             os.read(notify_read, 128)
             status = worker.poll()
@@ -142,6 +188,7 @@ def run_process(
     idle_timeout_sec: float = 0,
     stream_stderr: bool = False,
     env: dict[str, str] | None = None,
+    options: ProcessOptions = ProcessOptions(),
     on_stdout_line: Callable[[str], None] | None = None,
     on_stderr_line: Callable[[str], None] | None = None,
     control: TurnControl | None = None,
@@ -168,18 +215,22 @@ def run_process(
         stderr_pending = bytearray()
         stderr_overflow = False
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        if pass_fds:
+        additions, tmp_fd = options.environment(stack)
+        environment = {**os.environ, **(env or {}), **additions}
+        if tmp_fd >= 0:
+            pass_fds = (*pass_fds, tmp_fd)
+        if pass_fds or options.nice:
             # A separate process owns the lock during execution so the native CLI
             # can freely close inherited fds. Its control pipe also detects SIGKILL.
             read_fd, write_fd = os.pipe()
             stack.callback(os.close, write_fd)
-            cmd = [sys.executable, "-I", str(Path(__file__).resolve()), str(read_fd), *cmd]
+            cmd = [sys.executable, "-I", str(Path(__file__).resolve()), str(read_fd), str(options.nice), str(tmp_fd), *cmd]
             pass_fds = (*pass_fds, read_fd)
         try:
             proc = subprocess.Popen(
                 cmd, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                bufsize=0, pass_fds=pass_fds, env={**os.environ, **(env or {})},
+                bufsize=0, pass_fds=pass_fds, env=environment,
             )
         finally:
             if pass_fds:
@@ -322,4 +373,4 @@ def run_process(
 
 
 if __name__ == "__main__":
-    os._exit(_guard_worker(int(sys.argv[1]), sys.argv[2:]))
+    os._exit(_guard_worker(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]))

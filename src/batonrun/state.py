@@ -15,8 +15,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from batonrun.models import ModelSettings, TaskListItem, TaskRecord, TurnInfo, TurnRecord, display_text
+from batonrun.models import GitReceipt, ModelSettings, TaskListItem, TaskRecord, TurnInfo, TurnRecord, display_text
 from batonrun.private_files import private_opener, reserve_database
+
+
+_SCHEMA_VERSION = 6
+# Workflow describes current work, independent of the Leader's lifecycle decision.
+_LAST_STATUS = """CASE WHEN r.agent='agy' AND r.status='ok' AND r.evidence_status='unknown'
+    AND trim(r.summary)='' THEN 'no_reply' ELSE r.status END"""
+_WORKFLOW = f"""CASE WHEN r.status='running' THEN 'running'
+    WHEN t.status!='active' THEN t.status WHEN r.id IS NULL THEN 'not_started'
+    WHEN r.status='interrupted' THEN 'interrupted'
+    WHEN ({_LAST_STATUS})='ok' THEN 'awaiting_review' ELSE 'needs_attention' END"""
 
 
 def utc_now() -> str:
@@ -77,7 +87,7 @@ class StateStore:
             return
         if self.db_path.is_file():
             with closing(self._raw_connect()) as conn:
-                if conn.execute("PRAGMA user_version").fetchone()[0] >= 5:
+                if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
                     self._initialized = True
                     return
         for directory in (self.home, self.logs_root, self.locks_root, self.worktrees_root):
@@ -109,7 +119,7 @@ class StateStore:
     def _init_db(self) -> None:
         with closing(self._raw_connect()) as conn, conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version >= 5:
+            if version >= _SCHEMA_VERSION:
                 return
             if version >= 2:
                 conn.execute("BEGIN IMMEDIATE")
@@ -186,10 +196,14 @@ class StateStore:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(turns)")}
         for name, definition in (("model_json", "TEXT NOT NULL DEFAULT '{}'"), ("permission", "TEXT"),
                                  ("seed_source", "TEXT"), ("seed_summary_chars", "INTEGER"),
-                                 ("seed_summary_truncated", "INTEGER")):
+                                 ("seed_summary_truncated", "INTEGER"), ("git_json", "TEXT NOT NULL DEFAULT '{}'"),
+                                 ("tools_completed", "INTEGER"), ("reconnect_count", "INTEGER"), ("result_reason", "TEXT")):
             if name not in columns:
                 conn.execute(f"ALTER TABLE turns ADD COLUMN {name} {definition}")
-        conn.execute("PRAGMA user_version=5")
+        if "group_name" not in {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}:
+            conn.execute("ALTER TABLE tasks ADD COLUMN group_name TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(group_name,updated_at DESC)")
+        conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
     def _recover_legacy_first_turns(self, conn: sqlite3.Connection) -> None:
         # v1 created the task and logs before dispatch, but wrote the first
@@ -314,7 +328,7 @@ class StateStore:
             turns_count=row["turns_count"],
             notes=row["notes"],
             created_at=row["created_at"],
-            updated_at=row["updated_at"],
+            updated_at=row["updated_at"], group=row["group_name"],
         )
 
     @staticmethod
@@ -348,6 +362,8 @@ class StateStore:
             model_settings=ModelSettings(**json.loads(row["model_json"])),
             permission=row["permission"], seed_source=row["seed_source"], seed_summary_chars=row["seed_summary_chars"],
             seed_summary_truncated=None if row["seed_summary_truncated"] is None else bool(row["seed_summary_truncated"]),
+            git=GitReceipt(**json.loads(row["git_json"])), tools_completed=row["tools_completed"],
+            reconnect_count=row["reconnect_count"], result_reason=row["result_reason"],
         )
 
     def create_task(
@@ -365,6 +381,7 @@ class StateStore:
         notes: str = "",
         reuse_active_session: bool = False,
         defer_until_dispatch: bool = False,
+        group: str | None = None,
     ) -> TaskRecord:
         """Create an enrollment or stage a new task for atomic publication with its first turn."""
         now = utc_now()
@@ -372,7 +389,7 @@ class StateStore:
             task_id=task_id or self.new_task_id(), title=title, agent=agent, project_dir=project_dir,
             workdir=workdir, isolation=isolation, worktree_branch=worktree_branch,
             source_session_id=source_session_id, active_session_id=active_session_id,
-            status="active", turns_count=0, notes=notes, created_at=now, updated_at=now,
+            status="active", turns_count=0, notes=notes, created_at=now, updated_at=now, group=group,
         )
         if defer_until_dispatch:
             return task
@@ -391,6 +408,7 @@ class StateStore:
     @staticmethod
     def _insert_task(conn: sqlite3.Connection, task: TaskRecord) -> None:
         values = task.to_dict()
+        values["group_name"] = values.pop("group")
         values.update(project_dir=_db_path(task.project_dir), workdir=_db_path(task.workdir),
                       title=display_text(task.title), notes=display_text(task.notes))
         columns = ", ".join(values)
@@ -422,7 +440,7 @@ class StateStore:
                 raise KeyError(f"Task not found: {target}")
             row = conn.execute("""SELECT task_id, turn_number, action, agent, CASE WHEN agent='agy' AND status='ok'
                 AND evidence_status='unknown' AND trim(summary)='' THEN 'no_reply' ELSE status END AS status,
-                stdout_log, stderr_log, created_at, duration_sec, evidence_status, timeout_reason, model_json,
+                stdout_log, stderr_log, created_at, duration_sec, evidence_status, timeout_reason, result_reason, model_json,
                 permission, fork_mode, seed_source, seed_summary_chars, seed_summary_truncated FROM turns
                 WHERE task_id=? AND turn_number=?""", (task.task_id, task.turns_count if number is None else number)).fetchone()
             if row is None:
@@ -499,6 +517,18 @@ class StateStore:
                 match = self._row_to_task(row)
         return match or found
 
+    @staticmethod
+    def _filters(project: str | None, agent: str | None, group: str | None, status: str | None,
+                 state: str | None = None, task_id: str | None = None) -> tuple[str, list[Any]]:
+        clauses, params = [], []
+        for field, value in (("t.task_id", task_id), ("t.project_dir", _db_path(project)), ("t.agent", agent),
+                             ("t.group_name", group), ("t.status", None if status == "all" else status),
+                             (_WORKFLOW, state)):
+            if value is not None:
+                clauses.append(f"{field} = ?")
+                params.append(value)
+        return ("WHERE " + " AND ".join(clauses) if clauses else ""), params
+
     def list_tasks(
         self,
         *,
@@ -508,31 +538,16 @@ class StateStore:
         limit: int = 50,
         running: bool = False,
         task_id: str | None = None,
+        group: str | None = None,
+        state: str | None = None,
     ) -> list[TaskListItem]:
         if not self.db_path.exists():
             return []
-        clauses: list[str] = []
-        params: list[Any] = []
         norm = str(Path(project_dir).expanduser().resolve()) if project_dir else None
-        if task_id is not None:
-            clauses.append("t.task_id = ?")
-            params.append(task_id)
-        if norm is not None:
-            clauses.append("t.project_dir = ?")
-            params.append(_db_path(norm))
-        if agent:
-            clauses.append("t.agent = ?")
-            params.append(agent)
-        if status and status != "all":
-            clauses.append("t.status = ?")
-            params.append(status)
-        if running:
-            clauses.append("r.status = 'running'")
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where, params = self._filters(norm, agent, group, status, "running" if running else state, task_id)
         # A later independent check has its own outcome but no worker permission or effort.
         sql = f"""SELECT t.*, r.action AS last_turn_action,
-            CASE WHEN r.agent='agy' AND r.status='ok' AND r.evidence_status='unknown' AND trim(r.summary)=''
-                 THEN 'no_reply' ELSE r.status END AS last_turn_status,
+            {_LAST_STATUS} AS last_turn_status, {_WORKFLOW} AS workflow_state,
             CASE WHEN r.status!='running' THEN r.duration_sec END AS last_duration_sec,
             w.turn_number AS last_worker_turn_number, w.model_json, w.permission,
             CASE WHEN r.action='check' THEN r.turn_number ELSE (
@@ -548,10 +563,60 @@ class StateStore:
             self._recover_interrupted(conn, task_id=task_id, project=norm, task_agent=agent)
             rows = conn.execute(sql, params).fetchall()
         return [TaskListItem(**vars(self._row_to_task(r)), last_turn_action=r["last_turn_action"],
+                             workflow_state=r["workflow_state"],
                              last_turn_status=r["last_turn_status"], last_duration_sec=r["last_duration_sec"],
                              last_worker_turn_number=r["last_worker_turn_number"], permission=r["permission"],
                              last_check_turn_number=r["last_check_turn_number"],
                              effective_effort=json.loads(r["model_json"] or "{}").get("effective_effort")) for r in rows]
+
+    def history_count(self, project_dir: str | None, agent: str | None, group: str | None) -> int:
+        if not self.db_path.exists():
+            return 0
+        project = str(Path(project_dir).expanduser().resolve()) if project_dir else None
+        where, params = self._filters(project, agent, group, None)
+        with self._connect() as conn:
+            return conn.execute(f"SELECT count(*) FROM tasks t {where}", params).fetchone()[0]
+
+    def task_summary(self, *, project_dir: str | None, agent: str | None, group: str | None,
+                     status: str | None, state: str | None) -> dict[str, Any]:
+        """Aggregate all matching tasks without loading prompts, replies or per-turn logs."""
+        project = str(Path(project_dir).expanduser().resolve()) if project_dir else None
+        where, params = self._filters(project, agent, group, status, state)
+        counts: dict[str, int] = {}
+        turns = failures = checks = tools = commits = unknown_tools = unknown_commits = 0
+        duration = 0.0
+        if self.db_path.exists():
+            with self._connect() as conn:
+                self._recover_interrupted(conn, project=project, task_agent=agent)
+                rows = conn.execute(f"""SELECT t.task_id, {_WORKFLOW} AS workflow, a.action, a.status,
+                    a.duration_sec, a.tools_completed, a.git_json
+                    FROM tasks t LEFT JOIN turns r ON r.task_id=t.task_id AND r.turn_number=t.turns_count
+                    LEFT JOIN turns a ON a.task_id=t.task_id {where} ORDER BY t.task_id""", params)
+                previous = None
+                for row in rows:
+                    if row["task_id"] != previous:
+                        previous = row["task_id"]
+                        key = row["workflow"]
+                        counts[key] = counts.get(key, 0) + 1
+                    if not row["action"]:
+                        continue
+                    turns += 1
+                    if row["status"] == "running":
+                        continue
+                    failures += row["status"] != "ok"
+                    duration += row["duration_sec"]
+                    if row["action"] == "check":
+                        checks += 1
+                        continue
+                    count = json.loads(row["git_json"]).get("commit_count")
+                    unknown_commits += count is None
+                    commits += count or 0
+                    unknown_tools += row["tools_completed"] is None
+                    tools += row["tools_completed"] or 0
+        return dict(group=group, task_count=sum(counts.values()), states=counts, turn_count=turns,
+                    failed_turn_count=failures, finished_checks=checks, cumulative_duration_sec=round(duration, 2),
+                    tools_completed=tools, commit_count=commits, unknown_tool_turns=unknown_tools,
+                    unknown_commit_turns=unknown_commits)
 
     def last_check(self, task_id: str) -> TurnRecord:
         """Select the same independent check for review and for replay."""
@@ -575,6 +640,7 @@ class StateStore:
         isolation: str | None = None,
         worktree_branch: str | None = None,
         require_check: bool = False,
+        group: str | None = None,
     ) -> TaskRecord:
         existing = self.get_task(task_id)
         if existing is None:
@@ -584,6 +650,8 @@ class StateStore:
             updates["active_session_id"] = active_session_id
         if status is not None:
             updates["status"] = status
+        if group is not None:
+            updates["group_name"] = group or None
         if title is not None:
             updates["title"] = display_text(title)
         if notes is not None:
@@ -633,6 +701,8 @@ class StateStore:
             "model_json": json.dumps(asdict(turn.model_settings)),
             "permission": turn.permission, "seed_source": turn.seed_source,
             "seed_summary_chars": turn.seed_summary_chars, "seed_summary_truncated": turn.seed_summary_truncated,
+            "git_json": json.dumps(asdict(turn.git)), "tools_completed": turn.tools_completed,
+            "reconnect_count": turn.reconnect_count, "result_reason": turn.result_reason,
         }
 
     @staticmethod

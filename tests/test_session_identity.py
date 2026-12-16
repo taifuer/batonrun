@@ -252,6 +252,7 @@ class SessionIdentityTests(unittest.TestCase):
             "sys.stdin.read()\n"
             "sid = 'new-child' if 'fork' in sys.argv else sys.argv[-2]\n"
             "print(json.dumps({'type': 'thread.started', 'thread_id': sid}))\n"
+            "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Done'}}))\n"
             "print(json.dumps({'type':'turn.completed'}))\n", encoding="utf-8")
         binary.chmod(0o700)
         store = StateStore(self.root / "state")

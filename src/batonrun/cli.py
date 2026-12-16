@@ -17,7 +17,9 @@ from typing import Any, TextIO
 from batonrun import __version__
 from batonrun.adapters import SUPPORTED_AGENTS, canonical_agent
 from batonrun.adapters.base import BinaryNotFoundError, format_transcript_markdown
-from batonrun.models import MANUAL_SEED_CHARS, PERMISSION_MODES, TASK_STATUSES, TaskRecord, TurnRecord, display_text
+from batonrun.models import (MANUAL_SEED_CHARS, PERMISSION_MODES, TASK_STATUSES, WORKFLOW_STATES,
+                             TaskRecord, TurnRecord, display_text)
+from batonrun.runner import ProcessOptions
 from batonrun.service import BatonrunService, ExecutionReport, recovery_advice, turn_details
 from batonrun.state import StateStore
 from batonrun.task_view import TaskSelectionError, overview, select_task, status_line
@@ -94,10 +96,14 @@ def _print_model_settings(values: dict[str, Any], indent: str = "") -> None:
 def _compact_turn(task: TaskRecord, turn: TurnRecord | None) -> dict[str, Any]:
     data = {"task_id": task.task_id, "task_status": task.status, "agent": task.agent,
             "project_dir": task.project_dir, "workdir": task.workdir, "isolation": task.isolation,
-            "worktree_branch": task.worktree_branch,
+            "worktree_branch": task.worktree_branch, "group": task.group,
             "active_session_id": task.active_session_id, "turn_number": None}
     if turn is not None:
         path = turn.reply_path()
+        if turn.action != "check":
+            data.update(asdict(turn.git))
+            data.update(reconnect_count=turn.reconnect_count, tools_completed=turn.tools_completed,
+                        result_reason=turn.result_reason)
         data.update(turn_number=turn.turn_number, action=turn.action, session_id=turn.session_id_after,
                     status=turn.status, exit_code=None if turn.status == "running" else turn.exit_code,
                     duration_sec=turn.duration_sec, timeout_reason=turn.timeout_reason,
@@ -113,6 +119,17 @@ def _compact_turn(task: TaskRecord, turn: TurnRecord | None) -> dict[str, Any]:
         if advice:
             data["recovery"] = advice
     return data
+
+
+def _print_git(turn: TurnRecord, indent: str = "") -> None:
+    git = turn.git
+    if git.head_change:
+        state = {True: "clean", False: "dirty", None: "unknown"}[git.working_tree_clean]
+        _print_text(f"{indent}Git: {git.branch or '-'}  {(git.head_before or '-')[:10]} -> "
+                    f"{(git.head_after or '-')[:10]} ({git.head_change})  commits={git.commit_count}  "
+                    f"tree={state}  untracked={git.untracked_count}")
+        for commit in git.commits_created or ():
+            _print_text(f"{indent}  {commit['hash'][:10]}  {commit['subject']}")
 
 
 def _print_report(report: ExecutionReport, *, as_json: bool, compact: bool = False) -> None:
@@ -137,6 +154,7 @@ def _print_report(report: ExecutionReport, *, as_json: bool, compact: bool = Fal
     if turn.usage:
         _print_text(f"Usage:      {json.dumps(turn.usage, ensure_ascii=False)} ({turn.usage_context()['scope']})")
     if ev.is_git_repo:
+        _print_git(turn)
         _print_text(f"Changed:    {len(ev.changed_files)} file(s) in this turn")
         if ev.changed_files:
             for f in ev.changed_files[:20]:
@@ -197,6 +215,21 @@ def _add_time_limits(parser: argparse.ArgumentParser, default: int) -> None:
                              "silent for minutes. Allow 480–600s or use 0 to disable this phase limit.")
 
 
+def _add_process_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
+                        help="Set a non-secret child process variable for this run (repeatable)")
+    parser.add_argument("--nice", type=int, default=0, help="Increase the child niceness by 0–19 (lower priority)")
+    parser.add_argument("--isolated-tmpdir", type=Path, nargs="?", const=Path("/var/tmp"), metavar="BASE",
+                        help="Create and clean up a private temporary directory under BASE (default: /var/tmp)")
+    parser.add_argument("--heartbeat-sec", type=_seconds, default=0,
+                        help="Write JSON heartbeats and early timeout alerts to stderr (0 disables)")
+
+
+def _process_options(args: argparse.Namespace) -> ProcessOptions:
+    base = args.isolated_tmpdir
+    return ProcessOptions(tuple(args.env), base.expanduser().resolve() if base else None, args.nice)
+
+
 def _permission(value: str) -> str:
     if value == "workspace-write":
         raise argparse.ArgumentTypeError("For Codex use --permission write (maps to -s workspace-write).")
@@ -212,7 +245,9 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
         choices=PERMISSION_MODES,
         default="write",
         help="Default: write. read-only (alias readonly) / write map to Codex -s read-only / workspace-write, "
-             "Claude Code plan / acceptEdits and agy plan / accept-edits. OpenCode supports write, auto and yolo.",
+             "Claude Code plan / acceptEdits and agy plan / accept-edits. OpenCode supports write, auto and yolo. "
+             "Codex write may block localhost listeners (EPERM). Review HTTP tests and run them with "
+             "batonrun check in an environment that permits binding.",
     )
     parser.add_argument("--model", help="Override model passed to the worker CLI")
     parser.add_argument("--effort", help="Native reasoning effort or OpenCode variant (OpenCode requires --model)")
@@ -231,14 +266,13 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
     )
     _add_time_limits(parser, 1800)
     parser.add_argument("--reasoning-idle-timeout", type=_seconds,
-                        help="Idle seconds with no reported active tool. High effort can be silent for 3–5 minutes. "
+                        help="Idle seconds with no reported active tool. High effort can be silent for 10+ minutes. "
                              "Defaults to --idle-timeout; 0 disables this phase limit.")
     parser.add_argument("--grace-on-active", type=_seconds, default=0,
                         help="Seconds of total-time grace for recent tool completion (one grant by default)")
     parser.add_argument("--max-grace", type=_seconds,
                         help="Total automatic grace budget for this turn. Each grant requires a distinct recent successful tool.")
-    parser.add_argument("--heartbeat-sec", type=_seconds, default=0,
-                        help="Write one JSON heartbeat to stderr at this interval while the worker runs (0 disables)")
+    _add_process_options(parser)
     parser.add_argument("--stream", action="store_true", help="Mirror worker stderr progress live")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     parser.add_argument("--compact", action="store_true", help="With --json, print a short result for the leader")
@@ -357,6 +391,7 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
                         help="Start an independent child with the source worker reply and target Git history")
     _add_common_run_args(p_fork)
     for dispatch in (p_start, p_fork):
+        dispatch.add_argument("--group", help="Group this task with other batches, e.g. release-1.2")
         dispatch.add_argument("--task-id-file", type=Path, metavar="PATH",
                               help="Create this new file with the task ID as soon as the first turn is registered")
 
@@ -380,8 +415,13 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
     status_filter = p_tasks.add_mutually_exclusive_group()
     status_filter.add_argument("--status", choices=("all", *TASK_STATUSES), help="Task lifecycle (default: active)")
     status_filter.add_argument("--all", dest="status", action="store_const", const="all", help="Alias for --status all")
-    p_tasks.add_argument("--running", action="store_true", help="Only tasks with a running turn, across statuses unless filtered")
-    p_tasks.add_argument("--limit", type=int, default=50)
+    workflow = p_tasks.add_mutually_exclusive_group()
+    workflow.add_argument("--running", action="store_true", help="Alias for --state running")
+    workflow.add_argument("--state", choices=WORKFLOW_STATES, help="Filter by current workflow state")
+    p_tasks.add_argument("--group", help="Filter by task group")
+    size = p_tasks.add_mutually_exclusive_group()
+    size.add_argument("--summary", action="store_true", help="Aggregate all matching tasks and turns (default: all statuses)")
+    size.add_argument("--limit", type=int, default=50)
     p_tasks.add_argument("--json", action="store_true")
 
     # show
@@ -404,8 +444,11 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
         target.add_argument("--latest", action="store_true", help="Select the only active task in this project")
         reader.add_argument("--project", "-C", help="Project for --latest (default: current directory)")
         reader.add_argument("--agent", "-a", type=canonical_agent, choices=SUPPORTED_AGENTS, help="Narrow --latest to this worker")
+    for selector in (p_progress, p_watch, p_show, p_res):
+        selector.add_argument("--group", help="Narrow --latest to this task group")
     p_progress.add_argument("--json", action="store_true")
     p_progress.add_argument("--compact", action="store_true", help="Print JSON on a single line")
+    p_show.add_argument("--running", action="store_true", help="With --latest, pin the only running turn")
     for reader in (p_progress, p_watch):
         reader.add_argument("--running", action="store_true", help="With --latest, select and pin the only running turn")
         reader.add_argument("--turn", type=int, help="Observe this exact turn (default: current turn at startup)")
@@ -430,6 +473,11 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
     status = p_stat.add_mutually_exclusive_group()
     status.add_argument("status_value", metavar="STATUS", nargs="?", choices=TASK_STATUSES, help="New task status")
     status.add_argument("--set", dest="new_status", choices=TASK_STATUSES, help="Set task status")
+    groups = p_stat.add_mutually_exclusive_group()
+    groups.add_argument("--group", help="Filter the overview, or assign a group when given a task ID")
+    groups.add_argument("--clear-group", action="store_true", help="Remove this task from its group")
+    p_stat.add_argument("--dirty-check", action="store_true",
+                        help="Inspect one task's current worktree and last public worker update")
     p_stat.add_argument("--note", help="Append a timestamped note to the task")
     p_stat.add_argument("--require-check", action="store_true", help="Only mark done if the latest turn is a passing check")
     p_stat.add_argument("--json", action="store_true")
@@ -444,6 +492,7 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
                                   "Review the last command with 'batonrun show TASK --check' before using --repeat.")
     p_chk.add_argument("task_id", help="BatonRun task ID (or prefix)")
     _add_time_limits(p_chk, 600)
+    _add_process_options(p_chk)
     p_chk.add_argument("--stream", action="store_true")
     p_chk.add_argument("--repeat", action="store_true", help="Reuse this task's last check command and arguments")
     p_chk.add_argument("--json", action="store_true")
@@ -474,12 +523,12 @@ def _dispatch(service: BatonrunService, args: argparse.Namespace, expected_turn:
         timeout_sec=args.timeout, lock_wait_sec=args.lock_wait, idle_timeout_sec=args.idle_timeout,
         tool_idle_timeout_sec=args.tool_idle_timeout, reasoning_idle_timeout_sec=args.reasoning_idle_timeout,
         grace_on_active_sec=args.grace_on_active, max_grace_sec=args.max_grace,
-        heartbeat_sec=args.heartbeat_sec, stream_stderr=args.stream,
+        heartbeat_sec=args.heartbeat_sec, stream_stderr=args.stream, options=_process_options(args),
     )
     if args.command == "resume":
         return service.resume_task(args.target, reopen=args.reopen, expected_turn=expected_turn, **options)
     options.update(
-        task_id_file=args.task_id_file, use_worktree=args.worktree is not None,
+        task_id_file=args.task_id_file, use_worktree=args.worktree is not None, group=args.group,
         worktree_branch=None if args.worktree == "__AUTO__" else args.worktree,
     )
     if args.command == "start":
@@ -503,7 +552,17 @@ def _check_argv(argv: list[str]) -> list[str]:
             task.append(arg)
         else:
             options.append(arg)
-            if arg in ("--timeout", "--lock-wait", "--idle-timeout", "--tool-idle-timeout"):
+            if arg == "--isolated-tmpdir":
+                # With no base, don't let argparse consume the task ID after reordering.
+                has_base = (i + 1 < len(argv) and not argv[i + 1].startswith("-")
+                            and (task or not argv[i + 1].startswith("t_")))
+                if has_base:
+                    i += 1
+                    options[-1] += "=" + argv[i]
+                else:
+                    options[-1] += "=/var/tmp"
+            elif arg in ("--timeout", "--lock-wait", "--idle-timeout", "--tool-idle-timeout",
+                         "--env", "--nice", "--heartbeat-sec"):
                 i += 1
                 if i == len(argv):
                     # Keep the task ID out of the missing option's value slot.
@@ -544,11 +603,17 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--include-timings requires JSON output without --log, --stderr or --diff.")
         if getattr(args, "compact", False) and (not args.json or raw):
             raise ValueError("--compact requires JSON output without --log, --stderr or --diff.")
+        if getattr(args, "group", None) is not None:
+            args.group = args.group.strip()
+            if not args.group or len(args.group) > 100 or not args.group.isprintable():
+                raise ValueError("--group must be a printable name of 1–100 characters.")
         expected_turn = None
         if args.command in ("progress", "watch", "show", "inspect", "resume"):
             running = getattr(args, "running", False)
+            if args.group and not args.latest:
+                raise ValueError("--group requires --latest here. Use 'status TASK --group NAME' to assign a group.")
             if args.latest:
-                selected = select_task(service.store, args.project or ".", args.agent, running=running)
+                selected = select_task(service.store, args.project or ".", args.agent, running=running, group=args.group)
                 args.task_id = selected.task_id
                 if args.command == "resume":
                     if selected.last_turn_status == "running":
@@ -647,6 +712,12 @@ def main(argv: list[str] | None = None) -> int:
                             line += f" phase={snapshot['phase']}"
                         if snapshot["remaining_sec"] is not None:
                             line += f" remaining={snapshot['remaining_sec']}s"
+                        if snapshot["idle_remaining_sec"] is not None:
+                            line += f" idle_remaining={snapshot['idle_remaining_sec']}s"
+                        if snapshot["near_timeout_reason"]:
+                            line += f" near_timeout={snapshot['near_timeout_reason']} ({snapshot['near_timeout_remaining_sec']}s)"
+                        if snapshot["timeout_alert"]:
+                            line += " alert=" + ",".join(snapshot["timeout_alert_reasons"])
                         _print_text(line + "  " + (snapshot["last_agent_message"] or snapshot["last_activity"]))
                     sys.stdout.flush()
             except KeyboardInterrupt:
@@ -666,7 +737,11 @@ def main(argv: list[str] | None = None) -> int:
                     idle_left = progress["idle_remaining_sec"]
                     idle = "idle limit disabled" if idle_left is None else f"{idle_left}s until idle timeout"
                     _print_text(f"Phase: {progress['phase']}  silent {progress['idle_elapsed_sec']}s  {idle}")
-                if progress["near_timeout"]:
+                if progress.get("rollout_updated_at"):
+                    _print_text(f"Codex rollout: {progress['rollout_updated_at']} ({progress['rollout_bytes']} bytes)")
+                if progress["near_timeout_reason"]:
+                    _print_text(f"Near timeout: {progress['near_timeout_reason']} in {progress['near_timeout_remaining_sec']}s.")
+                elif progress["near_timeout"]:
                     _print_text("Total deadline is within 90s.")
                 if progress.get("current_tool"):
                     elapsed = progress["current_tool_elapsed_sec"]
@@ -700,23 +775,44 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command in ("tasks", "list"):
-            tasks = service.store.list_tasks(
-                project_dir=args.project,
-                agent=args.agent,
-                status=args.status or ("all" if args.running else "active"),
-                running=args.running,
-                limit=args.limit,
-            )
+            state = "running" if args.running else args.state
+            status = args.status or ("all" if state or args.summary else "active")
+            filters = dict(project_dir=args.project, agent=args.agent, group=args.group, status=status, state=state)
+            if args.summary:
+                summary = service.store.task_summary(**filters)
+                if args.json:
+                    metadata_json(summary)
+                else:
+                    _print_text(f"Tasks: {summary['task_count']}  " + "  ".join(
+                        f"{k}={v}" for k, v in sorted(summary["states"].items())))
+                    _print_text(f"Turns: {summary['turn_count']}  unsuccessful={summary['failed_turn_count']}  "
+                                f"finished checks={summary['finished_checks']}  cumulative={summary['cumulative_duration_sec']}s")
+                    _print_text(f"Tools: {summary['tools_completed']}  Commits: {summary['commit_count']}")
+                    if summary["unknown_tool_turns"] or summary["unknown_commit_turns"]:
+                        _print_text(f"Missing turn counts: tools={summary['unknown_tool_turns']}  "
+                                    f"commits={summary['unknown_commit_turns']}")
+                return 0
+            tasks = service.store.list_tasks(**filters, limit=args.limit)
             if args.json:
                 metadata_json([t.to_dict() for t in tasks])
             elif not tasks:
-                print("No tracked tasks found.")
+                history = service.store.history_count(args.project, args.agent, args.group)
+                if state or args.status or args.limit == 0:
+                    print("No tasks match these filters.")
+                elif history:
+                    flags = [part for flag, value in (("-C", args.project), ("-a", args.agent), ("--group", args.group))
+                             if value for part in (flag, value)]
+                    command = shlex.join(["batonrun", "tasks", *flags, "--all"])
+                    _print_text(f"No active tracked tasks. {history} in history. See: {command}")
+                else:
+                    print("No tracked tasks found.")
             else:
                 for t in tasks:
                     _print_text(
                         f"{t.task_id}  [{t.status:<8}]  {t.agent:<8} turns={t.turns_count:<2}  {t.updated_at}  {t.title}"
                     )
-                    _print_text(f"          project: {t.project_dir} ({t.isolation})")
+                    group = f"  group={t.group}" if t.group else ""
+                    _print_text(f"          project: {t.project_dir} ({t.isolation})  {t.workflow_state}{group}")
                     if t.last_turn_action:
                         _print_text(f"          last: {t.last_turn_action} {t.last_turn_status}"
                                     + (f" ({t.last_duration_sec}s)" if t.last_duration_sec is not None else ""))
@@ -808,6 +904,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{tr.duration_sec}s changed={len(tr.changed_files)} session={tr.session_id_after or '-'}"
                 )
                 _print_model_settings(asdict(tr.model_settings), indent="      ")
+                _print_git(tr, indent="      ")
                 first_line = (tr.summary.splitlines()[0] if tr.summary else "")[:120]
                 if first_line:
                     _print_text(f"      summary: {first_line}")
@@ -822,22 +919,33 @@ def main(argv: list[str] | None = None) -> int:
             args.new_status = args.new_status or args.status_value
             if args.note is not None and not args.note.strip():
                 raise ValueError("The review note is empty.")
-            updating = bool(args.new_status or args.note or args.require_check)
+            assignment = args.group if args.task_id else None
+            if args.clear_group:
+                assignment = ""
+            updating = bool(args.new_status or args.note or args.require_check or assignment is not None)
+            if args.dirty_check and (not args.task_id or updating):
+                raise ValueError("--dirty-check requires a single task ID without updates.")
             if (args.task_id is not None or updating) and (args.project or args.agent):
                 raise ValueError("--project and --agent only filter the project overview.")
             if not updating:
                 if args.task_id is None:
-                    tasks = service.store.list_tasks(project_dir=args.project or ".", agent=args.agent, limit=-1)
+                    tasks = service.store.list_tasks(project_dir=args.project or ".", agent=args.agent,
+                                                     group=args.group, limit=-1)
                 else:
                     task = service.store.get_task(args.task_id)
                     if task is None:
                         raise ValueError(f"Task not found: {args.task_id}")
                     tasks = service.store.list_tasks(task_id=task.task_id, status="all")
+                dirty = service.dirty_check(tasks[0]) if args.dirty_check else None
                 if args.json:
-                    reports = [overview(t) for t in tasks]
+                    reports = [overview(t, inspected=args.dirty_check) for t in tasks]
+                    if dirty:
+                        reports[0]["dirty_check"] = dirty
                     metadata_json(reports if args.task_id is None else reports[0])
                 elif not tasks:
                     filters = ["-C", args.project or "."] + (["-a", args.agent] if args.agent else [])
+                    if args.group:
+                        filters.extend(["--group", args.group])
                     _print_text(f"No matching active tasks. See history: batonrun list {shlex.join(filters)} --all")
                 else:
                     for t in tasks:
@@ -848,24 +956,37 @@ def main(argv: list[str] | None = None) -> int:
                             if t.last_check_turn_number and t.last_worker_turn_number:
                                 stale = " (before latest worker turn)" if t.last_check_turn_number < t.last_worker_turn_number else ""
                                 _print_text(f"  Worker: #{t.last_worker_turn_number}  Check: #{t.last_check_turn_number}{stale}")
-                        hint = overview(t)["hint"]
+                        if dirty:
+                            _print_text(f"  Current worktree ({dirty['observed_at']}): {dirty['status']}")
+                            if dirty.get("working_tree_clean"):
+                                print("    Clean")
+                            for key in ("staged", "unstaged", "untracked", "unverified"):
+                                for path in dirty.get(key, []):
+                                    _print_text(f"    {key}: {path}")
+                            if dirty.get("warning"):
+                                _print_text(f"  Warning: {dirty['warning']}")
+                            if dirty.get("last_agent_message"):
+                                _print_text(f"  Worker #{dirty['worker_turn']}: {dirty['last_agent_message']}")
+                        hint = overview(t, inspected=args.dirty_check)["hint"]
                         if hint:
                             _print_text(f"  {hint}")
                 return 0
-            if not args.task_id or not (args.new_status or args.note):
+            if not args.task_id or not (args.new_status or args.note or assignment is not None):
                 raise ValueError("To update a task, provide its ID and a status or --note.")
             updated = service.store.update_task(
-                args.task_id, status=args.new_status, append_note=args.note, require_check=args.require_check
+                args.task_id, status=args.new_status, append_note=args.note, require_check=args.require_check, group=assignment
             )
             if args.json:
                 metadata_json(updated.to_dict())
             else:
-                _print_text(f"Updated {updated.task_id}: status={updated.status}")
+                _print_text(f"Updated {updated.task_id}: status={updated.status}" +
+                            (f" group={updated.group or '-'}" if assignment is not None else ""))
             return 0
 
         if args.command == "check":
             turn = service.run_check(
                 args.task_id, args.cmd, repeat=args.repeat, timeout_sec=args.timeout, stream_stderr=args.stream,
+                options=_process_options(args), heartbeat_sec=args.heartbeat_sec,
                 lock_wait_sec=args.lock_wait, idle_timeout_sec=args.idle_timeout, tool_idle_timeout_sec=args.tool_idle_timeout,
             )
             if args.compact:

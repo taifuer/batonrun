@@ -65,6 +65,9 @@ def _read(turn: TurnInfo | TurnRecord, suffix: str) -> dict:
                 result.update(last_agent_message=activity_preview(data["last_agent_message"] or "", 200) or None,
                               last_agent_message_at=data.get("last_agent_message_at"),
                               recent_activities=[activity_preview(s) for s in data["recent_activities"][-3:]])
+            if (isinstance(data.get("rollout_bytes"), int) and data["rollout_bytes"] >= 0
+                    and isinstance(data.get("rollout_updated_at"), str)):
+                result.update(rollout_bytes=data["rollout_bytes"], rollout_updated_at=data["rollout_updated_at"])
             counts = data.get("tool_counts_by_type")
             if (isinstance(counts, dict) and counts.keys() <= TOOL_CATEGORIES
                     and all(type(n) is int and n >= 0 for n in counts.values())):
@@ -146,7 +149,43 @@ def extend_turn(turn: TurnInfo, add: float | None, owner: Path, *, tool_idle: fl
                     reasoning_idle_timeout_sec=data.get("reasoning_idle_timeout_sec"))
 
 
-def progress_fields(turn: TurnInfo | TurnRecord | None) -> dict[str, Any]:
+class DeadlineAlerts:
+    """One observer, one turn. A new deadline or new worker output re-arms the alert."""
+
+    def __init__(self) -> None:
+        self.reported: dict[str, float] = {}
+
+    def observe(self, upcoming: dict[str, float]) -> list[str]:
+        changed = [reason for reason, deadline in upcoming.items() if self.reported.get(reason) != deadline]
+        self.reported = upcoming
+        return changed
+
+
+def _timeout_fields(now: float, deadline: float | None, total_limit: float | None,
+                    idle_since: float | None, idle_limit: float | None, idle_reason: str,
+                    alerts: DeadlineAlerts | None) -> dict[str, Any]:
+    active = {}
+    if deadline is not None:
+        active["total"] = (deadline, total_limit)
+    if idle_limit and idle_since is not None:
+        active[idle_reason] = (idle_since + idle_limit, idle_limit)
+    # Short test/check deadlines get a proportional window, long ones a two-minute warning.
+    upcoming = {key: end for key, (end, limit) in active.items()
+                if 0 < end - now <= (min(120, limit / 4) if limit else 90)}
+    reason = min(upcoming, key=upcoming.get) if upcoming else None
+    triggered = alerts.observe(upcoming) if alerts is not None else []
+    elapsed = max(0, now - idle_since) if idle_since is not None else None
+    return dict(remaining_sec=round(max(0, deadline - now), 2) if deadline is not None else None,
+                near_timeout=deadline is not None and deadline - now <= 90,
+                near_timeout_reason=reason,
+                near_timeout_remaining_sec=round(upcoming[reason] - now, 2) if reason else None,
+                timeout_alert=bool(triggered), timeout_alert_reasons=triggered,
+                idle_timeout_sec=idle_limit,
+                idle_elapsed_sec=round(elapsed, 2) if elapsed is not None else None,
+                idle_remaining_sec=round(max(0, idle_limit - elapsed), 2) if idle_limit and elapsed is not None else None)
+
+
+def progress_fields(turn: TurnInfo | TurnRecord | None, alerts: DeadlineAlerts | None = None) -> dict[str, Any]:
     data = _read(turn, ".progress.json") if turn and turn.stdout_log else {}
     control = _read(turn, ".control.json") if turn and turn.stdout_log else {}
     running = turn is not None and turn.status == "running" and control.get("open", False)
@@ -156,20 +195,25 @@ def progress_fields(turn: TurnInfo | TurnRecord | None) -> dict[str, Any]:
     idle_since = data.pop("idle_since", None)
     data.pop("current_tool_started_at", None)
     phase = None
-    idle_elapsed = idle_limit = None
+    idle_limit = None
+    idle_reason = "idle"
     if running and "idle_timeout_sec" in control and idle_since is not None:
         phase = "tool" if turn.agent == "check" or data.get("current_tool") is not None else "reasoning"
         idle_limit = control.get(f"{phase}_idle_timeout_sec")
         if idle_limit is None:
             idle_limit = control["idle_timeout_sec"]
-        idle_elapsed = max(0, now - idle_since)
+        else:
+            idle_reason = f"{phase}_idle"
     if not running and data:
         data["current_tool"] = None
-    data.update(remaining_sec=round(max(0, deadline - now), 2) if running and deadline is not None else None,
-                near_timeout=bool(running and deadline is not None and deadline - now <= 90),
-                phase=phase, idle_timeout_sec=idle_limit,
-                idle_elapsed_sec=round(idle_elapsed, 2) if idle_elapsed is not None else None,
-                idle_remaining_sec=round(max(0, idle_limit - idle_elapsed), 2) if idle_limit and idle_elapsed is not None else None,
+    total = control.get("total_limit_sec")
+    if not isinstance(total, (float, int)) or total <= 0:
+        total = None
+    else:
+        total += control.get("extended_sec", 0) + control.get("grace_used_sec", 0)
+    data.update(_timeout_fields(now, deadline if running else None, total, idle_since if phase else None,
+                                idle_limit, idle_reason, alerts))
+    data.update(phase=phase,
                 current_tool_elapsed_sec=round(max(0, now - started), 2) if running and started is not None else None,
                 extended_sec=control.get("extended_sec", 0), grace_applied=control.get("grace_applied", False),
                 grace_used_sec=control.get("grace_used_sec"), max_grace_sec=control.get("max_grace_sec"))
@@ -191,6 +235,7 @@ class TurnControl:
         self._grants = 0
         self._granted_at_completion = 0
         self._heartbeat_sec = heartbeat_sec
+        self._alerts = DeadlineAlerts()
         self._next_write = 0.0
         self._next_read = 0.0
         self._idle_start: float | None = None
@@ -207,8 +252,9 @@ class TurnControl:
         # Persist an epoch timestamp for observers and only *increments* for the
         # runner. Wall-clock adjustments cannot shorten its monotonic timer.
         self._epoch_offset = time.time() - now
+        self._total_limit = max(0, self.original - now) if self.original is not None else None
         self._next_heartbeat = now + self._heartbeat_sec
-        data = dict(**self._identity, open=True, extended_sec=0.0, grace_applied=False,
+        data = dict(**self._identity, open=True, total_limit_sec=self._total_limit, extended_sec=0.0, grace_applied=False,
                     grace_used_sec=0.0, max_grace_sec=self.max_grace,
                     deadline_at=self._epoch_offset + self.original if self.original is not None else None)
         _write(_sidecar(self.turn, ".control.json"), data)
@@ -231,6 +277,8 @@ class TurnControl:
 
     def _read_idle_limits(self) -> None:
         data = _read(self.turn, ".control.json")
+        if data and self.original is not None:
+            self.deadline = self.original + data["extended_sec"] + self._grace_used
         if "idle_timeout_sec" in data:
             self._tool_idle = data["tool_idle_timeout_sec"]
             self._reasoning_idle = data["reasoning_idle_timeout_sec"]
@@ -275,23 +323,31 @@ class TurnControl:
                         if activity is not None else None)
         if parser:
             snapshot.update(parser.progress_messages())
+            snapshot.update(parser.rollout_activity)
         if snapshot != self._snapshot:
             _write(_sidecar(self.turn, ".progress.json"), snapshot)
             self._snapshot = snapshot
 
     def heartbeat(self, now: float) -> None:
-        if not self._heartbeat_sec or now < self._next_heartbeat or self._closed or self.parser is None or self._idle_start is None:
+        if not self._heartbeat_sec or self._closed or self._idle_start is None:
             return
-        self._next_heartbeat = now + self._heartbeat_sec
-        remaining = None
-        if self.original is not None:
-            data = _read(self.turn, ".control.json")
-            deadline = self.original + data["extended_sec"] + self._grace_used if data else self.deadline
-            remaining = round(max(0, deadline - now), 2)
+        limit, reason = self._phase_limit()
+        since = self._last_activity if self._last_activity is not None else self._idle_start
+        total = self._total_limit + (self.deadline - self.original) if self.original is not None else None
+        times = _timeout_fields(now, self.deadline, total, since, limit, reason, self._alerts)
+        if now >= self._next_heartbeat:
+            self._next_heartbeat = now + self._heartbeat_sec
+        elif not times["timeout_alert"]:
+            return
+        parser = self.parser
         message = dict(event="heartbeat", task_id=self.turn.task_id, turn_number=self.turn.turn_number,
-                       elapsed_sec=round(now - self._idle_start, 2), phase="tool" if self.parser.current_tool else "reasoning",
-                       tools_completed=self.parser.tools_completed, remaining_sec=remaining,
-                       near_timeout=remaining is not None and remaining <= 90, last_agent_message=self.parser.last_agent_message)
+                       elapsed_sec=round(now - self._idle_start, 2),
+                       phase="tool" if parser is None or parser.current_tool else "reasoning",
+                       tools_completed=parser.tools_completed if parser else 0,
+                       reconnect_count=parser.reconnect_count if parser else 0,
+                       last_agent_message=parser.last_agent_message if parser else None, **times)
+        if parser:
+            message.update(parser.rollout_activity)
         try:
             print(display_text(json.dumps(message, ensure_ascii=False)), file=sys.stderr, flush=True)
         except (OSError, ValueError):

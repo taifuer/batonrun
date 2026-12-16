@@ -393,7 +393,7 @@ class RunControls(unittest.TestCase):
 
     def test_native_terminal_retries_and_nonzero_exit(self):
         for prompt, status in (("recovered","ok"), ("permanent","error"), ("quota","error"),
-                               ("no-terminal","error"), ("exit-bad","error"), ("retry-no-reply","error"),
+                               ("no-terminal","error"), ("exit-bad","error"), ("retry-no-reply","no_reply"),
                                ("truncated","error"), ("file-only","ok")):
             with self.subTest(prompt=prompt):
                 run = self.start(prompt, expected=int(status != "ok"))
@@ -405,6 +405,9 @@ class RunControls(unittest.TestCase):
                     self.assertEqual(len([s for s in turn["warnings"] if "Reconnecting" in s]), 2)
                     progress = json.loads(self.cli("progress", turn["task_id"], "--json").stdout)
                     self.assertEqual(progress["reconnect_count"], 2)
+                elif status == "no_reply":
+                    self.assertEqual((turn["reconnect_count"], turn["result_reason"]), (2, "no_reply"))
+                    self.assertEqual(turn["recovery"]["kind"], "no_reply")
                 elif status != "ok":
                     self.assertTrue(turn["errors"])
                     if prompt == "truncated":
@@ -894,8 +897,11 @@ class RunControls(unittest.TestCase):
         self.assertEqual((tr["requested_model"], tr["requested_effort"]), ("request", "high"))
         self.assertEqual((tr["effective_model"], tr["effective_effort"]), ("from-rollout", "max"))
         self.assertEqual(tr["effective_effort_source"], "codex.rollout.turn_context")
+        self.assertGreater(json.loads(self.cli("progress", tid, "--json").stdout)["rollout_bytes"], 0)
         # A matching prompt cannot override a different turn ID in the native stream.
-        self.assertIsNone(self.start("other-native-turn")["turn"]["effective_model"])
+        other = self.start("other-native-turn")["turn"]
+        self.assertIsNone(other["effective_model"])
+        self.assertNotIn("rollout_bytes", json.loads(self.cli("progress", other["task_id"], "--json").stdout))
         next_turn = json.loads(self.cli("resume", tid, "-m", "unreported", "--json").stdout)["turn"]
         self.assertIsNone(next_turn["requested_effort"])
         self.assertIsNone(next_turn["effective_model"])
