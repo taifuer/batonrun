@@ -24,6 +24,39 @@ class TestStreaming(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
+    def test_codex_reconnect_streams_and_reason_changes(self):
+        parser = get_adapter("codex").output_parser()
+        def retry(n, reason):
+            return f"Reconnecting... {n}/5 ({reason})"
+        self.assertFalse(parser.feed(retry(1, "tls")))
+        self.assertFalse(parser.stderr_line(json.dumps(dict(type="error", error={"message": retry(1, "tls")}))))
+        self.assertEqual(parser.reconnect_count, 1)
+        self.assertFalse(parser.stderr_line(retry(2, "websocket idle")))
+        self.assertFalse(parser.reconnect_fields()["stalled_reconnect_loop"])
+        self.assertFalse(parser.feed('{"type":"turn.started"}'))
+        self.assertFalse(parser.feed(json.dumps(dict(type="error", message=retry(3, "websocket idle")))))
+        self.assertTrue(parser.reconnect_fields()["stalled_reconnect_loop"])
+        self.assertTrue(parser.feed('{"type":"item.completed","item":{"type":"command_execution"}}'))
+        self.assertEqual(parser.reconnect_fields()["consecutive_reconnects"], 0)
+        self.assertEqual(parser.reconnect_count, 3)
+
+    def test_slow_fragments_credit_real_output_only(self):
+        # A large tool event may span a full idle period. When the line proves
+        # to be a reconnect, its fragments must stop extending the deadline.
+        for kind in ("item.completed", "error"):
+            parser = get_adapter("codex").output_parser()
+            script = (
+                "import time,sys,json\n"
+                "line=json.dumps(dict(type=sys.argv[1],message='Reconnecting... 1/5'))\n"
+                "for part in [line[:5],line[5:10],line[10:15],line[15:]]:\n"
+                "    print(part,end='',flush=True);time.sleep(.15)\n"
+                "print(flush=True);time.sleep(.2)\n"
+            )
+            result = run_process([sys.executable, "-c", script, kind], cwd=self.root,
+                                 timeout_sec=4, idle_timeout_sec=.5, on_stdout_line=parser.feed)
+            self.assertEqual(result.timed_out, kind == "error")
+            self.assertEqual(parser.reconnect_count, int(kind == "error"))
+
     def test_intermediate_messages_survive_tools_and_final_replies_on_all_four_clis(self):
         codex = lambda kind, **item: dict(type="item." + kind, item=item)
         claude = lambda role, *blocks: dict(type=role, message={"content": list(blocks)})

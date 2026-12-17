@@ -160,6 +160,29 @@ batonrun tasks -C . --group release-1.2 --summary --json
 
 普通列表默认显示活动任务，`--all` 查看历史。`--state` 和 `--summary` 默认跨任务状态，可加 `--status active` 限定范围。`--summary` 统计全部匹配任务，`states` 按任务数分组，`turn_count` 包含 Worker 和独立检查，`failed_turn_count` 统计报错、中断、超时和空答复轮次。`cumulative_duration_sec` 是各已结束轮次记录时长之和，并行执行时会重叠。`tools_completed` 和 `commit_count` 对已结束的 Worker 轮次求和，同一提交跨轮次重新出现可能重复计入。`unknown_tool_turns` 和 `unknown_commit_turns` 单独列出缺少计数的轮次数。
 
+分组复盘时可按下表读取 `tasks -C . --group release-1.2 --summary --json`。省略 `-C` 会汇总所有项目中同名的组。
+
+| 要看什么 | 字段和口径 |
+| --- | --- |
+| 实现与验收 | `worker_statuses` 按已结束的 Worker 轮次统计，`successful_worker_turns` 和 `failed_worker_turns` 分列成功和未成功的轮次。`passed_checks`、`failed_checks` 和 `check_pass_rate` 单独统计独立检查，通过率为 0–1，没有检查时为 `null` |
+| 并行耗时 | `wall_span_sec` 从最早轮次开始到最晚轮次结束，包含中间等待，只计算已结束的轮次。缺少起点时为 `null` |
+| 网络重试 | `reconnect_count` 是重连总数，`reconnected_task_count` 按任务去重，`unknown_reconnect_turns` 表示缺少计数的轮次数 |
+| 版本变更 | `commits_created` 按完整哈希去重，`unique_commit_count` 为已记录的不同提交数。旧记录可能只保留 5 条，`commits_complete=false` 表示有缺失，`partial_commit_turns` 统计列表被截断的轮次 |
+
+### 自动与分组结单
+
+单轮调研可用 `start --auto-done`。Worker 返回 `ok` 且退出码为 0 时自动结单。实现任务可在验收时用 `check --auto-done`，要求最近的 Worker 和本次检查均成功。默认保留 `active` 供 Leader 复核。自动结单只更新仍处于 `active` 的任务。
+
+```bash
+batonrun start -a codex --permission read-only --auto-done -m "核对 README 的环境要求"
+batonrun check t_00000001 --auto-done -- python3 -m unittest
+batonrun check t_00000002 --repeat --auto-done
+batonrun status -C . --group release-1.2 done --require-check --dry-run --json
+batonrun status -C . --group release-1.2 done --require-check --json
+```
+
+分组结单默认只处理当前目录登记的任务，可用 `-C` 指定项目、`-a` 限定 Worker。预览列出符合条件的 `eligible` 和被跳过的 `skipped` 及原因。执行时重新核对状态，`changed` 列出实际结单的任务号。运行中、已归档、已结单、失败、没有成功 Worker 或最近一次检查失败的任务会跳过。加 `--require-check` 时，最后一轮必须是通过的独立检查，返工前的检查无法用于结单。只需人工复核的批次可省略该选项。
+
 ### 运行环境与本地测试
 
 `start`、`fork`、`resume` 和 `check` 共用以下选项。下面把编译和测试线程数配置传给本轮子进程，并在项目外创建临时目录。
@@ -173,8 +196,12 @@ batonrun check t_00000001 --env UV_THREADPOOL_SIZE=2 --isolated-tmpdir /var/tmp 
 
 - `--env NAME=VALUE` 可重复，重名以最后一个为准。参数只传给本轮启动的进程。原生 CLI 内部的工具还受其环境策略约束。BatonRun 不将这些参数写入保存的命令，进程列表、Shell 历史和程序输出可能包含值，请仅传普通配置。
 - `--nice 10` 将子进程的 niceness 增加 10，降低调度优先级。允许 0–19。需要限制线程数时使用目标程序支持的环境变量。
-- `--isolated-tmpdir [BASE]` 在已存在的可写父目录下创建独立目录，默认父目录为 `/var/tmp`。同时设置 `TMPDIR`、`TMP`、`TEMP`，这三个变量与手工设置互斥。选择项目外且没有上级 Git 仓库的路径。轮次结束时清理临时目录，保留的产物请写入工作区。断电或整个进程组被强杀时可能留下临时文件。
+- Linux 下可用 `--cpus 0,2-3` 指定 CPU 亲和性。先用 `taskset -pc $$` 查看可用编号，指定的编号都应在该范围内。亲和性限定运行位置，线程数由程序控制。`--ionice-idle` 通过系统的 `ionice -c 3` 设置空闲 I/O 优先级，实际效果取决于磁盘调度器。
+- `--isolated-tmpdir [BASE]` 在已存在的可写父目录下创建权限为 `0700` 的独立目录，默认父目录为 `/var/tmp`。同时设置 `TMPDIR`、`TMP`、`TEMP`，这三个变量与手工设置互斥。选择项目外且没有上级 Git 仓库的路径。轮次结束时清理临时目录，保留的产物请写入工作区。断电或整个进程组被强杀时可能留下临时文件。
+- 降权测试可加 `--isolated-tmpdir-shared`，单独使用时在 `/var/tmp` 新建随机目录。配合 `--isolated-tmpdir BASE` 可指定父目录，测试账号需要能穿过所有父目录。共享目录使用 `1777`，其他本机账号也能列出文件名和创建文件，敏感文件请放在私有目录中。父目录权限保持不变。
 - `check TASK --repeat` 复用原验收命令及其参数。本轮生效的环境、临时目录、优先级和时限按当前调用设置。
+
+同一项目内，独立的 Codex `--permission read-only` 任务可共享工作目录和其中已安装的依赖。同一任务的两次派工仍然串行。传入 `--extra-arg`、`--add-dir`，使用其他权限或其他 Worker，以及执行 `check`、清理工作树时均独占目录。锁在共用同一个 `BATONRUN_HOME` 的 BatonRun 进程间生效。
 
 Codex 的 `--permission write` 使用 `workspace-write`。HTTP 测试监听本机端口可能报 `listen EPERM 127.0.0.1`。Leader 先复核测试代码，再在允许监听的环境中用 `batonrun check TASK -- node --test` 验收。独立检查继承调用者权限。BatonRun 识别到相关监听错误时会在回执中提示这条路径。
 
@@ -186,14 +213,14 @@ Codex 的 `--permission write` 使用 `workspace-write`。HTTP 测试监听本�
 | 只找正在执行的一轮 | `batonrun progress --latest --running -C . --agent codex --json`、`watch --latest --running` 和 `show --latest --running` 固定匹配到的轮次。可以找到正在检查或只读续聊的已结单任务。多个匹配时用 `list --running -C .` 查看候选任务号 |
 | 回顾历史参数 | `batonrun list --all --json` 等同于 `--status all`。`last_turn_action`、`last_turn_status` 和 `last_duration_sec` 属于最近一轮，运行中耗时在 `progress` 查。`permission` 和 `effective_effort` 属于 `last_worker_turn_number` 指向的工作轮，旧记录里的未知值为 `null` |
 | 看 worker 最终答复 | 派工加 `--json --compact` 取得 420 字符预览和完整回复的文件路径 `last_md`，无文件时为 `null`。用 `batonrun show <任务号> --last` 读全文，或加 `--json` 取正文和轮次。默认跳过独立 `check`，`--turn N` 精确选轮。旧任务可回退到数据库中的成功回复 |
-| 为长任务设时限 | `--timeout 1800` 限制等锁、派工准备和 worker 执行的总时长，进程清理和证据整理可能稍后结束。`--lock-wait 10` 单独限制等锁时间。`--idle-timeout 300` 可在 stdout 和 stderr 都安静 300 秒时结束 worker，默认关闭 |
+| 为长任务设时限 | `--timeout 1800` 限制等锁、派工准备和 worker 执行的总时长，进程清理和证据整理可能稍后结束。`--lock-wait 10` 单独限制等锁时间。`--idle-timeout 300` 可在 300 秒没有有效输出时结束 worker，默认关闭 |
 | 给当前轮次加时间 | `batonrun extend <任务号> --turn 2 --add 900 --tool-idle-timeout 600` 原子更新两个时限。总时长增量并发累加，阶段阈值取最近一次对该阶段的设置。可以只改阶段阈值，0 关闭该阶段的限制。普通 `check` 只有工具阶段 |
 | 程序中断后接回 | `progress` 或 `show` 会识别 `interrupted` 轮次。确认日志和工作区后，用 `resume <原任务号>` 续到已登记的原生 ID。fork 需取得不同的子 ID 才可续跑 |
 | 结单后复盘或返工 | 对已完成任务，`resume --permission read-only` 保留 `done`，写入模式自动重开。`--reopen` 可显式重开。任务使用登记时的 worker 和工作目录 |
 | 用摘要开一个新阶段 | `fork --seed-summary design.md --seed-summary review.md` 按传入顺序拼接，以文件名标出各段。手工摘要默认合计 32,000 个字符，包含文件名标题与分隔符。超出时整次派工报错，可调 `--seed-max-chars`。自动生成的上下文默认仍为 12,000 个字符 |
 | 自动生成交接内容 | `fork --auto-seed --seed-max-chars 6000` 创建独立原生会话，使用最近成功的 worker 答复和目标工作树最近 3 条 Git 提交。未纳管的会话读取原生历史尾部，agy 检查当前分支。最近一轮失败或没有可用答复时可提供已复核的 `--seed-summary`。原生 fork 在已知单会话文件超过 256 KiB 或工作轮数超过 3 轮时给出提示，仍执行原生 fork |
 
-共用 BatonRun 状态目录的 worker 和 `check` 会在同一工作树内排队。编辑器或其他进程在此期间写入的内容也会出现在本轮差异里。需要把改动归到单一 worker 时，首次派工加 `--worktree`。
+独立验收会等待同一工作树中的派工结束。编辑器或其他进程在此期间写入的内容也会出现在本轮差异里。需要把改动归到单一 worker 时，首次派工加 `--worktree`。
 
 长任务的进度和续时记录保存在每轮日志旁，轮询进度无需写入 SQLite。`status --set` 会更新任务数据库。若别的进程持续持有数据库写锁约 1 秒，命令会返回可重试的锁冲突错误。
 
@@ -202,22 +229,27 @@ Codex 的 `--permission write` 使用 `workspace-write`。HTTP 测试监听本�
 ```bash
 run_dir=$(mktemp -d)
 batonrun start -a codex -C . --prompt-file review.md --permission read-only \
-  --task-id-file "$run_dir/task.id" --json --compact >"$run_dir/result.json" &
+  --heartbeat-sec 600 --heartbeat-file "$run_dir/heartbeat.jsonl" \
+  --task-id-file "$run_dir/task.id" --json --compact --summary-chars 2000 >"$run_dir/result.json" &
 ```
 
 提示词含 Markdown、代码或 shell 变量时，可以用 `--prompt-file` 读取文件，也可以从标准输入传入。下面的单引号让反引号和 `$PATH` 原样到达 worker。
 
 ```bash
 batonrun start -a codex -C . --permission read-only --prompt-file - <<'TASK'
-请检查 `README.md` 里的安装步骤，确认 $PATH 示例是否适用于 bash。
+请检查 `README.md` 里的安装步骤，确认 $PATH 示例是否适用于 bash。引用文件时请核实文件存在并给出本机绝对路径。
 TASK
 ```
 
-`progress --json` 的 `phase` 为 `tool` 或 `reasoning`，后者表示当前没有已报告的活动工具。`idle_elapsed_sec` 从最近收到输出字节时起算，启动后尚无输出时从执行开始起算。`idle_timeout_sec` 是本阶段生效的阈值，`idle_remaining_sec` 是距阶段超时的秒数。改阈值会沿用已静默的时间。已关闭的倒计时、旧记录的未知时间或已结束的轮次显示 `null`。在执行中的有限总时限剩余 90 秒以内，`near_timeout` 为真。
+`progress --json` 的 `phase` 为 `tool` 或 `reasoning`，后者表示当前没有已报告的活动工具。`idle_elapsed_sec` 从最近一次有效输出起算，启动后尚无输出时从执行开始起算。`idle_timeout_sec` 是本阶段生效的阈值，`idle_remaining_sec` 是距阶段超时的秒数。改阈值会沿用已静默的时间。已关闭的倒计时、旧记录的未知时间或已结束的轮次显示 `null`。在执行中的有限总时限剩余 90 秒以内，`near_timeout` 为真。
 
 `last_agent_message` 保留本轮最近一条可确认的公开阶段说明，合并为单行，最多 200 字。工具输出和最终答复各有自己的位置。原生事件尚未给出可确认的阶段说明时，该字段为 `null`。`last_agent_message_at` 是 BatonRun 收到说明的时间。`recent_activities` 按先后顺序列出最近三条工具活动，`last_activity` 是最近活动的 160 字预览。读取旧记录或损坏的快照时，最多回看 stdout 末尾 64 KiB 和 stderr 末尾 4 KiB。回看范围外的说明为 `null`。从日志找回说明时，原始接收时间也为 `null`。由日志重建的计数在窗口被截断时带有 `truncated=true`。并行工具有明确开始事件但缺少调用 ID 时，BatonRun 跟踪尚未结束的数量。无法判定哪一个调用仍在执行时，工具耗时显示为 `null`。
 
-在匹配本轮 Codex 会话与任务上下文后，进度和心跳还会显示本地会话文件的 `rollout_bytes` 和 `rollout_updated_at`。比较相邻两次采样可以了解文件是否仍在写入。最近一次 stdout 或 stderr 输出字节才会重置静默计时。会话文件变化不触发续时。
+Codex 的 `error`、`turn.failed` 和已识别的重连诊断不会重置静默计时。`last_activity_at` 记录最近收到数据的时间，`last_productive_activity_at` 记录最近一次有效输出。会话文件的 `rollout_bytes` 和 `rollout_updated_at` 可用于观察落盘情况，单纯文件增长不会续时。
+
+进度、心跳和回执包含 `last_reconnect_at`、`last_reconnect_message` 和 `consecutive_reconnects`。连续两次出现相同重连原因且没有新进展时，`stalled_reconnect_loop=true`，已启用的心跳和 `watch` 会提前报告。恢复输出后预警解除，重连总数保留。实际终止仍按配置的时限执行。
+
+恢复 Codex 会话时，若本地会话文件超过 2.5 MiB，或上一轮出现未恢复的重连循环，BatonRun 会提示拆分任务。文件大小仅供参考。可以用 `start` 分开处理不同议题。上次交付可核实时，`fork --auto-seed` 可带入摘要。若上次中断或失败，先核实已有改动，再用 `fork --seed-summary FILE` 传入审阅过的交接说明。
 
 ### 定时查看长任务
 
@@ -233,10 +265,12 @@ Worker 的 `--json --compact` 回执和 `show TASK --turn N --json --compact` �
 | --- | --- |
 | `head_before`、`head_after`、`branch_before`、`branch` | 执行前后的 HEAD 和分支 |
 | `head_change` | `unchanged`、`initial`、`fast_forward`、`non_fast_forward`、`unborn` 或 `removed` |
-| `commit_count`、`commits_created` | 结束 HEAD 相对开始 HEAD 新增可达的提交数，以及最近 5 条提交的完整哈希和最多 120 字的标题 |
+| `commit_count`、`commits_created` | 结束 HEAD 相对开始 HEAD 新增可达的提交数，精简输出显示最近 5 条的哈希和最多 120 字的标题，`commits_omitted` 是省略条数。新轮次的完整 `git.commits_created` 保存全部新增可达提交 |
 | `working_tree_clean`、`untracked_count` | 执行结束时整棵工作树是否干净、未跟踪文件数 |
 
 切分支、合并和变基都可能引入已有提交。提交范围只反映本地历史变化，无法据此确认操作者或是否推送。Worker 已提交改动时，`changed_count` 仍能反映本轮的内容变化，工作树也可以是干净的。
+
+`start`、`fork`、`resume`、`check` 和 `show` 的 `--json --compact` 默认预览 420 个字符。使用 `--summary-chars 2000` 调整上限，0 表示只取元数据。Worker 取开头，检查取输出尾部。`summary_chars` 是保存的摘要长度，`summary_truncated` 表示本次预览有裁剪。Worker 回复中的 `sandbox:` 链接会触发路径提示，原文保留在答复文件里。
 
 精简输出展示前两条错误和警告。`error_count`、`warning_count` 是总数，`errors_omitted`、`warnings_omitted` 是未展示的条数。用 `show <任务号> --turn N --json` 读取完整列表。
 
@@ -252,7 +286,9 @@ batonrun progress t_00000001 --turn 1 --json --include-timings
 
 前台执行 `start`、`fork`、`resume` 或 `check` 时，可加 `--heartbeat-sec 600`。Worker 即使保持安静，BatonRun 也会定期在 stderr 写一行 JSON，包含任务、轮次、阶段说明、已完成工具数和剩余时间。stdout 可单独接收最终结果。心跳同时给出阶段静默剩余时间 `idle_remaining_sec` 和重连次数 `reconnect_count`。
 
-总时限或当前静默时限进入最后 25%（最多提前 120 秒）时，`watch` 和已启用的心跳会提前发一次提醒。常规汇报周期保持不变。收到新输出或调整时限后，按新的截止时间计算。JSON 中 `timeout_alert=true` 表示本次触发预警，`timeout_alert_reasons` 列出新触发的原因。`near_timeout_reason` 和 `near_timeout_remaining_sec` 给出预警范围内最先到期的限制和秒数，单次 `progress` 也可读取。原有的 `near_timeout` 仍只表示总时限剩余 90 秒以内。
+调用方合并 stdout 和 stderr 时，可用 `--heartbeat-file PATH` 把心跳、预警和派工提示单独写入 JSONL 文件。请选择已存在目录中的新文件名，每次运行独立创建，权限为 `0600`。仅指定文件时默认每 60 秒一次，短任务可能留下空文件。`--stream` 和等锁提示仍使用 stderr。
+
+总时限或当前静默时限进入最后 25%（最多提前 120 秒）时，`watch` 和已启用的心跳会提前发一次提醒。常规汇报周期保持不变。收到有效输出或调整时限后，按新的截止时间计算。JSON 中 `timeout_alert=true` 表示本次触发预警，`timeout_alert_reasons` 列出新触发的原因。`near_timeout_reason` 和 `near_timeout_remaining_sec` 给出预警范围内最先到期的限制和秒数，单次 `progress` 也可读取。原有的 `near_timeout` 仍只表示总时限剩余 90 秒以内。
 
 选择 `--effort xhigh` 或 `max` 且生效的推理静默限制大于 0、小于 600 秒时，会收到一次配置提示。启用心跳时该提示以 `event=warning` 输出，常规心跳和提前预警使用 `event=heartbeat`。
 

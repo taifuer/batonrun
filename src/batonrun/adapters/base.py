@@ -228,16 +228,28 @@ class OutputParser:
                     tool_counts_by_type=dict(self.tool_counts_by_type), tool_counts_partial=self.truncated_stream,
                     recent_activities=list(self.recent_activities))
 
-    def feed(self, line: str) -> None:
+    def feed(self, line: str) -> bool:
+        """False marks a diagnostic-only line that must not extend an idle budget."""
+        productive = False
+        seen = False
         for event in iter_json_lines(line):
             self.parsed.event_count += 1
             self.event(event)
+            seen = True
+            productive |= self.productive_event(event)
+        return productive or not seen
+
+    def productive_event(self, event: dict[str, Any]) -> bool:
+        return True
+
+    def reconnect_fields(self) -> dict[str, Any]:
+        return {}
 
     def event(self, event: dict[str, Any]) -> None:
         raise NotImplementedError
 
-    def stderr_line(self, line: str) -> None:
-        pass
+    def stderr_line(self, line: str) -> bool:
+        return True
 
     def classify_exit(self, successful_exit: bool) -> None:
         """Resolve provider diagnostics that depend on the native process outcome."""
@@ -308,6 +320,12 @@ def read_progress(agent: str, stdout_log: str | Path | None, stderr_log: str | P
         parser.feed(line)
     for line in errors:
         parser.stderr_line(line)
+    if agent == "codex":
+        progress.update(parser.reconnect_fields(), last_reconnect_at=None)
+        # Separate stdout and stderr tails have no common event clock. A completed
+        # turn must not look stalled just because its older stderr was read last.
+        if getattr(parser, "completed", False):
+            progress.update(consecutive_reconnects=0, stalled_reconnect_loop=False)
     progress.update(last_activity=activity_preview(parser.last_activity.strip() or stderr_last), current_tool=parser.current_tool,
                     tools_completed=parser.tools_completed, events_seen=parser.parsed.event_count,
                     reconnect_count=parser.reconnect_count, **parser.progress_messages(replay=True))

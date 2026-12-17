@@ -302,14 +302,15 @@ def _commit_range(root: Path, evidence: GitEvidence) -> None:
         added = int(_git_output(root, ["rev-list", "--count", after, "--"], env))
         evidence.head_change = "initial"
     revisions = f"{before}..{after}" if before else after
-    preview = []
+    commits = []
     if added:
-        raw = _git_output(root, ["log", "--no-notes", "--no-show-signature", "-5", "-z",
+        raw = _git_output(root, ["log", "--no-notes", "--no-show-signature", "-z",
                                  "--format=%H%x00%s", revisions, "--"], env)
         parts = raw.removesuffix(b"\0").split(b"\0")
         for oid, subject in zip(parts[::2], parts[1::2]):
-            preview.append({"hash": oid.decode("ascii"), "subject": subject.decode("utf-8", "replace")[:120]})
-    evidence.commit_count, evidence.commits_created = added, preview
+            commits.append({"hash": oid.decode("ascii"), "subject": subject.decode("utf-8", "replace")[:120]})
+    evidence.commit_count, evidence.commits_created = added, commits[:5]
+    evidence.additional_commits = commits[5:]
 
 
 def capture_snapshot(workdir: Path) -> RepoSnapshot:

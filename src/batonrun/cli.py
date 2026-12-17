@@ -19,7 +19,8 @@ from batonrun.adapters import SUPPORTED_AGENTS, canonical_agent
 from batonrun.adapters.base import BinaryNotFoundError, format_transcript_markdown
 from batonrun.models import (MANUAL_SEED_CHARS, PERMISSION_MODES, TASK_STATUSES, WORKFLOW_STATES,
                              TaskRecord, TurnRecord, display_text)
-from batonrun.runner import ProcessOptions
+from batonrun.control import activity_fields
+from batonrun.runner import ProcessOptions, cpu_list
 from batonrun.service import BatonrunService, ExecutionReport, recovery_advice, turn_details
 from batonrun.state import StateStore
 from batonrun.task_view import TaskSelectionError, overview, select_task, status_line
@@ -80,6 +81,8 @@ def _print_json(data: Any, *, compact: bool = False) -> None:
 def _preview(text: str, limit: int, *, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
+    if limit <= 1:
+        return "…"[:limit]
     return "…" + text[-(limit - 1):] if tail else text[:limit - 1] + "…"
 
 
@@ -93,21 +96,27 @@ def _print_model_settings(values: dict[str, Any], indent: str = "") -> None:
             _print_text(f"{indent}{field}: {detail}" + (f", requested {requested}" if requested else ""))
 
 
-def _compact_turn(task: TaskRecord, turn: TurnRecord | None) -> dict[str, Any]:
+def _compact_turn(task: TaskRecord, turn: TurnRecord | None, summary_chars: int = 420) -> dict[str, Any]:
     data = {"task_id": task.task_id, "task_status": task.status, "agent": task.agent,
             "project_dir": task.project_dir, "workdir": task.workdir, "isolation": task.isolation,
             "worktree_branch": task.worktree_branch, "group": task.group,
             "active_session_id": task.active_session_id, "turn_number": None}
     if turn is not None:
         path = turn.reply_path()
+        data.update(activity_fields(turn))
         if turn.action != "check":
             data.update(asdict(turn.git))
+            if turn.git.commits_created is not None:
+                data["commits_created"] = turn.git.commits_created[:5]
+                data["commits_omitted"] = max(0, (turn.git.commit_count or 0) - len(data["commits_created"]))
             data.update(reconnect_count=turn.reconnect_count, tools_completed=turn.tools_completed,
                         result_reason=turn.result_reason)
         data.update(turn_number=turn.turn_number, action=turn.action, session_id=turn.session_id_after,
                     status=turn.status, exit_code=None if turn.status == "running" else turn.exit_code,
                     duration_sec=turn.duration_sec, timeout_reason=turn.timeout_reason,
-                    summary=_preview(turn.summary, 420, tail=turn.action == "check"), changed_count=len(turn.changed_files),
+                    summary=_preview(turn.summary, summary_chars, tail=turn.action == "check"),
+                    summary_chars=len(turn.summary), summary_truncated=len(turn.summary) > summary_chars,
+                    changed_count=len(turn.changed_files),
                     evidence_status=turn.evidence_status, diff_file=turn.diff_file, stdout_log=turn.stdout_log,
                     stderr_log=turn.stderr_log, last_md=str(path) if path else None, **asdict(turn.model_settings),
                     permission=turn.permission, fork_mode=turn.fork_mode, seed_source=turn.seed_source,
@@ -128,13 +137,13 @@ def _print_git(turn: TurnRecord, indent: str = "") -> None:
         _print_text(f"{indent}Git: {git.branch or '-'}  {(git.head_before or '-')[:10]} -> "
                     f"{(git.head_after or '-')[:10]} ({git.head_change})  commits={git.commit_count}  "
                     f"tree={state}  untracked={git.untracked_count}")
-        for commit in git.commits_created or ():
+        for commit in (git.commits_created or [])[:5]:
             _print_text(f"{indent}  {commit['hash'][:10]}  {commit['subject']}")
 
 
-def _print_report(report: ExecutionReport, *, as_json: bool, compact: bool = False) -> None:
+def _print_report(report: ExecutionReport, *, as_json: bool, compact: bool = False, summary_chars: int = 420) -> None:
     if as_json:
-        data = _compact_turn(report.task, report.turn) if compact else report.to_dict()
+        data = _compact_turn(report.task, report.turn, summary_chars) if compact else report.to_dict()
         _print_json(data, compact=compact)
         return
     t = report.task
@@ -143,6 +152,7 @@ def _print_report(report: ExecutionReport, *, as_json: bool, compact: bool = Fal
     _print_text(f"Task:       {t.task_id} ({t.title})")
     _print_text(f"Turn:       #{turn.turn_number}")
     _print_text(f"Agent:      {turn.agent}  |  Action: {turn.action}" + (f" ({turn.fork_mode})" if turn.fork_mode else ""))
+    _print_text(f"Task state: {t.status}")
     _print_text(f"Status:     {turn.status} (exit={turn.exit_code}, {turn.duration_sec}s)")
     _print_model_settings(asdict(turn.model_settings))
     _print_text(f"Project:    {t.project_dir}")
@@ -192,6 +202,8 @@ def _print_check(turn: TurnRecord) -> None:
     _print_text(f"Logs:    {turn.stdout_log}")
     if turn.stderr_log:
         _print_text(f"         {turn.stderr_log}")
+    for warning in turn.warnings:
+        _print_text(f"WARNING: {warning}")
     if turn.summary:
         print("\n--- Output Tail ---")
         _print_text(turn.summary)
@@ -209,7 +221,7 @@ def _add_time_limits(parser: argparse.ArgumentParser, default: int) -> None:
                         help=f"Total seconds for lock wait and execution (default: {default}, 0 disables)")
     parser.add_argument("--lock-wait", type=_seconds, help="Maximum seconds to wait for the workdir (default: 10)")
     parser.add_argument("--idle-timeout", type=_seconds, default=0,
-                        help="Stop after this many seconds without worker output (default: disabled)")
+                        help="Stop after this many seconds without productive output (Codex reconnects do not reset it)")
     parser.add_argument("--tool-idle-timeout", type=_seconds,
                         help="Idle seconds during a tool or check (inherits --idle-timeout). Redirected tests can be "
                              "silent for minutes. Allow 480–600s or use 0 to disable this phase limit.")
@@ -219,15 +231,28 @@ def _add_process_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
                         help="Set a non-secret child process variable for this run (repeatable)")
     parser.add_argument("--nice", type=int, default=0, help="Increase the child niceness by 0–19 (lower priority)")
+    parser.add_argument("--cpus", metavar="LIST", help="Restrict child CPU affinity, e.g. 0,2-3 (Linux)")
+    parser.add_argument("--ionice-idle", action="store_true", help="Run the child with ionice -c 3")
+    parser.add_argument("--isolated-tmpdir-shared", action="store_true",
+                        help="Create a sticky 1777 temp directory for cross-user tests (default base: /var/tmp)")
     parser.add_argument("--isolated-tmpdir", type=Path, nargs="?", const=Path("/var/tmp"), metavar="BASE",
-                        help="Create and clean up a private temporary directory under BASE (default: /var/tmp)")
+                        help="Create and clean up a private 0700 temporary directory under BASE (default: /var/tmp)")
+    parser.add_argument("--heartbeat-file", type=Path, metavar="PATH",
+                        help="Send heartbeats to a new private JSONL file (default interval: 60 seconds)")
     parser.add_argument("--heartbeat-sec", type=_seconds, default=0,
-                        help="Write JSON heartbeats and early timeout alerts to stderr (0 disables)")
+                        help="JSON heartbeat interval in seconds (default: off, or 60 with --heartbeat-file)")
 
 
 def _process_options(args: argparse.Namespace) -> ProcessOptions:
-    base = args.isolated_tmpdir
-    return ProcessOptions(tuple(args.env), base.expanduser().resolve() if base else None, args.nice)
+    base = args.isolated_tmpdir or (Path("/var/tmp") if args.isolated_tmpdir_shared else None)
+    if args.heartbeat_file and getattr(args, "task_id_file", None):
+        if args.heartbeat_file.expanduser().resolve() == args.task_id_file.expanduser().resolve():
+            raise ValueError("--heartbeat-file and --task-id-file require separate paths.")
+    return ProcessOptions(env=tuple(args.env), tmp_base=base.expanduser().resolve() if base else None,
+                          nice=args.nice, cpus=cpu_list(args.cpus) if args.cpus is not None else (),
+                          ionice_idle=args.ionice_idle, tmp_shared=args.isolated_tmpdir_shared,
+                          heartbeat_file=args.heartbeat_file.expanduser().absolute() if args.heartbeat_file else None,
+                          auto_done=getattr(args, "auto_done", False))
 
 
 def _permission(value: str) -> str:
@@ -466,10 +491,11 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
     # status
     p_stat = sub.add_parser("status", help="See current project tasks, inspect one task or update its status",
                             epilog="Run 'batonrun status' here or 'batonrun status TASK' for one task. "
-                                   "After acceptance: batonrun status TASK done --require-check")
+                                   "After acceptance: batonrun status TASK done --require-check. "
+                                   "Preview a batch: batonrun status -C . --group NAME done --require-check --dry-run")
     p_stat.add_argument("task_id", nargs="?", help="Task ID or prefix (omit to see active tasks here)")
-    p_stat.add_argument("-C", "--project", help="Project for the overview (default: current directory)")
-    p_stat.add_argument("-a", "--agent", type=canonical_agent, choices=SUPPORTED_AGENTS, help="Filter the project overview")
+    p_stat.add_argument("-C", "--project", help="Project for the overview or group completion (default: current directory)")
+    p_stat.add_argument("-a", "--agent", type=canonical_agent, choices=SUPPORTED_AGENTS, help="Filter the project overview or group completion")
     status = p_stat.add_mutually_exclusive_group()
     status.add_argument("status_value", metavar="STATUS", nargs="?", choices=TASK_STATUSES, help="New task status")
     status.add_argument("--set", dest="new_status", choices=TASK_STATUSES, help="Set task status")
@@ -480,6 +506,8 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
                         help="Inspect one task's current worktree and last public worker update")
     p_stat.add_argument("--note", help="Append a timestamped note to the task")
     p_stat.add_argument("--require-check", action="store_true", help="Only mark done if the latest turn is a passing check")
+    p_stat.add_argument("--dry-run", "--preview", action="store_true",
+                        help="Preview group completion: status --group NAME done --dry-run")
     p_stat.add_argument("--json", action="store_true")
     for command in (p_tasks, p_progress, p_stat, p_show):
         timing = command.add_mutually_exclusive_group()
@@ -498,6 +526,12 @@ Replace TASK with a task ID or unique prefix. Use 'batonrun COMMAND -h' for deta
     p_chk.add_argument("--json", action="store_true")
     p_chk.add_argument("--compact", action="store_true", help="With --json, print a short verification result")
     p_chk.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (prefix with '--')")
+
+    for command in (p_start, p_fork, p_res, p_show, p_chk):
+        command.add_argument("--summary-chars", type=int, metavar="N",
+                             help="With --json --compact, include up to N summary characters (default: 420)")
+    p_start.add_argument("--auto-done", action="store_true", help="Mark a successful one-shot task done")
+    p_chk.add_argument("--auto-done", action="store_true", help="Mark done if both latest worker and check succeeded")
 
     # worktree-cleanup
     p_wt = sub.add_parser("worktree-cleanup", help="Remove a batonrun-managed git worktree")
@@ -562,7 +596,7 @@ def _check_argv(argv: list[str]) -> list[str]:
                 else:
                     options[-1] += "=/var/tmp"
             elif arg in ("--timeout", "--lock-wait", "--idle-timeout", "--tool-idle-timeout",
-                         "--env", "--nice", "--heartbeat-sec"):
+                         "--env", "--nice", "--heartbeat-sec", "--heartbeat-file", "--cpus", "--summary-chars"):
                 i += 1
                 if i == len(argv):
                     # Keep the task ID out of the missing option's value slot.
@@ -603,6 +637,11 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--include-timings requires JSON output without --log, --stderr or --diff.")
         if getattr(args, "compact", False) and (not args.json or raw):
             raise ValueError("--compact requires JSON output without --log, --stderr or --diff.")
+        if getattr(args, "summary_chars", None) is not None:
+            if not args.compact or args.summary_chars < 0:
+                raise ValueError("--summary-chars requires --json --compact and a nonnegative integer.")
+        else:
+            args.summary_chars = 420
         if getattr(args, "group", None) is not None:
             args.group = args.group.strip()
             if not args.group or len(args.group) > 100 or not args.group.isprintable():
@@ -696,7 +735,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command in ("start", "fork", "resume"):
             report = _dispatch(service, args, expected_turn)
-            _print_report(report, as_json=args.json, compact=args.compact)
+            _print_report(report, as_json=args.json, compact=args.compact, summary_chars=args.summary_chars)
             return 0 if report.turn.status == "ok" else 1
 
         if args.command == "watch":
@@ -716,6 +755,9 @@ def main(argv: list[str] | None = None) -> int:
                             line += f" idle_remaining={snapshot['idle_remaining_sec']}s"
                         if snapshot["near_timeout_reason"]:
                             line += f" near_timeout={snapshot['near_timeout_reason']} ({snapshot['near_timeout_remaining_sec']}s)"
+                        if snapshot.get("last_reconnect_message"):
+                            key = "stalled_reconnect_loop" if snapshot.get("stalled_reconnect_loop") else "last_reconnect"
+                            line += f" {key}={snapshot['last_reconnect_message']}"
                         if snapshot["timeout_alert"]:
                             line += " alert=" + ",".join(snapshot["timeout_alert_reasons"])
                         _print_text(line + "  " + (snapshot["last_agent_message"] or snapshot["last_activity"]))
@@ -746,6 +788,9 @@ def main(argv: list[str] | None = None) -> int:
                 if progress.get("current_tool"):
                     elapsed = progress["current_tool_elapsed_sec"]
                     _print_text(f"Tool: {progress['current_tool']}" + (f" ({elapsed}s)" if elapsed is not None else ""))
+                if progress.get("last_reconnect_message"):
+                    label = "Stalled reconnect loop" if progress.get("stalled_reconnect_loop") else "Last reconnect"
+                    _print_text(f"{label}: {progress['last_reconnect_message']}")
                 if progress["remaining_sec"] is not None or progress["reconnect_count"]:
                     _print_text(f"Remaining: {progress['remaining_sec']}s  Reconnects: {progress['reconnect_count']}"
                                 if progress["remaining_sec"] is not None else f"Reconnects: {progress['reconnect_count']}")
@@ -785,12 +830,20 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     _print_text(f"Tasks: {summary['task_count']}  " + "  ".join(
                         f"{k}={v}" for k, v in sorted(summary["states"].items())))
+                    _print_text(f"Workers: ok={summary['successful_worker_turns']}  failed={summary['failed_worker_turns']}  "
+                                f"checks passed={summary['passed_checks']}/{summary['finished_checks']}")
+                    span = summary["wall_span_sec"]
                     _print_text(f"Turns: {summary['turn_count']}  unsuccessful={summary['failed_turn_count']}  "
-                                f"finished checks={summary['finished_checks']}  cumulative={summary['cumulative_duration_sec']}s")
-                    _print_text(f"Tools: {summary['tools_completed']}  Commits: {summary['commit_count']}")
-                    if summary["unknown_tool_turns"] or summary["unknown_commit_turns"]:
+                                f"cumulative={summary['cumulative_duration_sec']}s  span={str(span)+'s' if span is not None else '?'}")
+                    _print_text(f"Tools: {summary['tools_completed']}  Reconnects: {summary['reconnect_count']} "
+                                f"({summary['reconnected_task_count']} tasks)  Commits: {summary['commit_count']} "
+                                f"({summary['unique_commit_count']} unique recorded)")
+                    if summary["unknown_tool_turns"] or summary["unknown_reconnect_turns"] or not summary["commits_complete"]:
                         _print_text(f"Missing turn counts: tools={summary['unknown_tool_turns']}  "
-                                    f"commits={summary['unknown_commit_turns']}")
+                                    f"reconnects={summary['unknown_reconnect_turns']}  commits={summary['unknown_commit_turns']}  "
+                                    f"partial commit lists={summary['partial_commit_turns']}")
+                    for commit in summary["commits_created"]:
+                        _print_text(f"  {commit['hash']}  {commit['subject']}")
                 return 0
             tasks = service.store.list_tasks(**filters, limit=args.limit)
             if args.json:
@@ -884,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
                     shutil.copyfileobj(stream, sys.stdout)
                 return 0
             if args.compact:
-                metadata_json(_compact_turn(task, selected_turn), compact=True)
+                metadata_json(_compact_turn(task, selected_turn, args.summary_chars), compact=True)
                 return 0
             if args.json:
                 metadata_json({"task": task.to_dict(), "turns": [turn_details(task, x) for x in turns]})
@@ -919,6 +972,25 @@ def main(argv: list[str] | None = None) -> int:
             args.new_status = args.new_status or args.status_value
             if args.note is not None and not args.note.strip():
                 raise ValueError("The review note is empty.")
+            if args.group and args.task_id == "done" and not args.new_status:
+                args.task_id, args.new_status = None, "done"
+            if args.group and args.task_id is None and args.new_status == "done":
+                if args.note or args.dirty_check:
+                    raise ValueError("--note and --dirty-check apply only to a single task.")
+                outcome = service.store.complete_group(project_dir=args.project or ".", agent=args.agent,
+                                                       group=args.group, require_check=args.require_check,
+                                                       dry_run=args.dry_run)
+                if args.json:
+                    metadata_json(outcome)
+                else:
+                    label = "Would close" if args.dry_run else "Closed"
+                    _print_text(f"{label} {len(outcome['eligible'])} tasks in {args.group}: "
+                                + " ".join(outcome["eligible"]))
+                    for item in outcome["skipped"]:
+                        _print_text(f"Skipped {item['task_id']}: {item['reason']}")
+                return 0
+            if args.dry_run:
+                raise ValueError("--dry-run requires status --group NAME done.")
             assignment = args.group if args.task_id else None
             if args.clear_group:
                 assignment = ""
@@ -989,13 +1061,19 @@ def main(argv: list[str] | None = None) -> int:
                 options=_process_options(args), heartbeat_sec=args.heartbeat_sec,
                 lock_wait_sec=args.lock_wait, idle_timeout_sec=args.idle_timeout, tool_idle_timeout_sec=args.tool_idle_timeout,
             )
-            if args.compact:
+            if args.compact or args.auto_done:
                 task = service.store.get_task(turn.task_id)
                 assert task is not None
-                _print_json(_compact_turn(task, turn), compact=True)
+            if args.compact:
+                _print_json(_compact_turn(task, turn, args.summary_chars), compact=True)
             elif args.json:
-                _print_json(turn.to_dict())
+                data = turn.to_dict()
+                if args.auto_done:
+                    data["task_status"] = task.status
+                _print_json(data)
             else:
+                if args.auto_done:
+                    _print_text(f"Task {task.task_id}: {task.status}")
                 _print_check(turn)
             return 0 if turn.status == "ok" else 1
 

@@ -22,16 +22,45 @@ if TYPE_CHECKING:
     from batonrun.control import TurnControl
 
 
+def cpu_list(value: str) -> tuple[int, ...]:
+    """Parse an affinity mask without expanding an arbitrary range from user input."""
+    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        raise ValueError("--cpus requires OS support for CPU affinity.")
+    allowed = os.sched_getaffinity(0)
+    selected = set()
+    for part in value.split(","):
+        if not re.fullmatch(r"[0-9]{1,9}(-[0-9]{1,9})?", part):
+            raise ValueError("Use --cpus with CPU IDs or ranges, e.g. 0,2-3.")
+        first, _, last = part.partition("-")
+        lo, hi = int(first), int(last or first)
+        if hi < lo or hi - lo >= len(allowed) or not allowed.issuperset(range(lo, hi + 1)):
+            raise ValueError(f"--cpus {part} outside allowed CPUs: {sorted(allowed)}")
+        selected.update(range(lo, hi + 1))
+    return tuple(sorted(selected))
+
+
 @dataclass(frozen=True)
 class ProcessOptions:
     """Per-launch options only. Do not include environment values in recorded argv."""
     env: tuple[str, ...] = ()
     tmp_base: Path | None = None
     nice: int = 0
+    cpus: tuple[int, ...] = ()
+    ionice_idle: bool = False
+    tmp_shared: bool = False
+    heartbeat_file: Path | None = None
+    auto_done: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= self.nice <= 19:
             raise ValueError("--nice must be between 0 and 19.")
+        if self.heartbeat_file is not None:
+            if os.path.lexists(self.heartbeat_file) or not self.heartbeat_file.parent.is_dir():
+                raise ValueError("--heartbeat-file requires a new file in an existing directory.")
+        if self.ionice_idle and not shutil.which("ionice"):
+            raise ValueError("--ionice-idle requires ionice on PATH.")
+        if self.tmp_shared and self.tmp_base is None:
+            raise ValueError("--isolated-tmpdir-shared requires --isolated-tmpdir.")
         for pair in self.env:
             name, separator, value = pair.partition("=")
             if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or "\0" in value:
@@ -49,6 +78,8 @@ class ProcessOptions:
             tmp_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, tmp_fd)
             stack.callback(_cleanup_tmp, directory, tmp_fd)
+            if self.tmp_shared:
+                os.fchmod(tmp_fd, 0o1777)
             values.update(TMPDIR=directory, TEMP=directory, TMP=directory)
         return values, tmp_fd
 
@@ -71,7 +102,8 @@ class ProcessResult:
 
 
 @contextlib.contextmanager
-def workdir_lock(locks_root: Path, workdir: Path, wait_sec: float | None = 2.0) -> Iterator[int]:
+def workdir_lock(locks_root: Path, workdir: Path, wait_sec: float | None = 2.0, *,
+                 shared: bool = False, task_id: str | None = None) -> Iterator[int]:
     """Yield an fd that the worker's guardian can retain if the runner dies."""
     # The guardian also runs this file as an isolated, stdlib-only script.
     from batonrun.models import display_text
@@ -79,13 +111,14 @@ def workdir_lock(locks_root: Path, workdir: Path, wait_sec: float | None = 2.0) 
 
     locks_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = hashlib.sha256(os.fsencode(workdir.resolve())).hexdigest()[:16]
-    lock_file = locks_root / f"workdir-{key}.lock"
+    lock_file = locks_root / (f"task-{task_id}.lock" if task_id else f"workdir-{key}.lock")
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     start = time.monotonic()
     announced = False
     with open(lock_file, "a+", encoding="utf-8", errors="backslashreplace", opener=private_opener) as fp:
         while True:
             try:
-                fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fp, mode | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 fp.seek(0)
@@ -97,15 +130,20 @@ def workdir_lock(locks_root: Path, workdir: Path, wait_sec: float | None = 2.0) 
                     print(display_text(f"Waiting for workdir lock held by {owner}"), file=sys.stderr, flush=True)
                     announced = True
                 time.sleep(min(0.1, wait_sec - elapsed) if wait_sec is not None else 0.1)
-        fp.seek(0)
-        fp.truncate()
-        fp.write(f"pid={os.getpid()} workdir={workdir.resolve()}\n")
-        fp.flush()
+        if not shared:
+            fp.seek(0)
+            fp.truncate()
+            fp.write(f"pid={os.getpid()} workdir={workdir.resolve()}\n")
+            fp.flush()
         if announced:
             print(display_text(f"Acquired workdir lock after {time.monotonic() - start:.2f}s: {workdir.resolve()}"),
                   file=sys.stderr, flush=True)
         # Closing the last fd releases flock. LOCK_UN would also unlock inherited duplicates.
-        yield fp.fileno()
+        try:
+            yield fp.fileno()
+        finally:
+            if not shared:
+                fp.truncate(0)
 
 
 def _terminate_process_group(proc: subprocess.Popen) -> None:
@@ -131,7 +169,7 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
-def _guard_worker(parent_pipe: int, nice: int, tmp_fd: int, argv: list[str]) -> int:
+def _guard_worker(parent_pipe: int, nice: int, tmp_fd: int, cpus: str, argv: list[str]) -> int:
     """Hold the workdir lock across worker execution, even if the caller is SIGKILLed."""
     with selectors.DefaultSelector() as selector:
         notify_read, notify_write = os.pipe()
@@ -141,6 +179,8 @@ def _guard_worker(parent_pipe: int, nice: int, tmp_fd: int, argv: list[str]) -> 
         selector.register(notify_read, selectors.EVENT_READ)
         selector.register(parent_pipe, selectors.EVENT_READ)
         try:
+            if cpus:
+                os.sched_setaffinity(0, {int(cpu) for cpu in cpus.split(",")})
             if nice:
                 os.nice(nice)
             worker = subprocess.Popen(argv)  # Only stdio passes into the native CLI.
@@ -189,8 +229,8 @@ def run_process(
     stream_stderr: bool = False,
     env: dict[str, str] | None = None,
     options: ProcessOptions = ProcessOptions(),
-    on_stdout_line: Callable[[str], None] | None = None,
-    on_stderr_line: Callable[[str], None] | None = None,
+    on_stdout_line: Callable[[str], bool | None] | None = None,
+    on_stderr_line: Callable[[str], bool | None] | None = None,
     control: TurnControl | None = None,
     tool_idle_sec: float | None = None,
     reasoning_idle_sec: float | None = None,
@@ -219,12 +259,15 @@ def run_process(
         environment = {**os.environ, **(env or {}), **additions}
         if tmp_fd >= 0:
             pass_fds = (*pass_fds, tmp_fd)
-        if pass_fds or options.nice:
+        if options.ionice_idle:
+            cmd = [shutil.which("ionice") or "ionice", "-c", "3", "--", *cmd]
+        if pass_fds or options.nice or options.cpus:
             # A separate process owns the lock during execution so the native CLI
             # can freely close inherited fds. Its control pipe also detects SIGKILL.
             read_fd, write_fd = os.pipe()
             stack.callback(os.close, write_fd)
-            cmd = [sys.executable, "-I", str(Path(__file__).resolve()), str(read_fd), str(options.nice), str(tmp_fd), *cmd]
+            cmd = [sys.executable, "-I", str(Path(__file__).resolve()), str(read_fd), str(options.nice),
+                   str(tmp_fd), ",".join(map(str, options.cpus)), *cmd]
             pass_fds = (*pass_fds, read_fd)
         try:
             proc = subprocess.Popen(
@@ -237,6 +280,10 @@ def run_process(
                 os.close(read_fd)
         last_activity = start
         last_output = None
+        # A partial line can be a large, slowly streaming tool result. Give it
+        # provisional credit only until the parser identifies the complete event.
+        partial: dict[str, float] = {}
+        drained_at_deadline = False
         timeout_reason = None
         drain_deadline = None
 
@@ -244,32 +291,36 @@ def run_process(
             selector.unregister(stream)
             stream.close()
 
-        def feed_lines(chunk: bytes) -> None:
+        def feed_lines(chunk: bytes) -> bool:
             if on_stdout_line is None:
-                return
+                return True
+            productive = False
             parts = chunk.split(b"\n")
             for part in parts[:-1]:
                 pending.extend(part)
-                on_stdout_line(pending.decode("utf-8", "replace"))
+                productive |= on_stdout_line(pending.decode("utf-8", "replace")) is not False
                 pending.clear()
             pending.extend(parts[-1])
+            return productive
 
-        def feed_stderr(chunk: bytes) -> None:
+        def feed_stderr(chunk: bytes) -> bool:
             nonlocal stderr_overflow
             if on_stderr_line is None:
-                return
+                return True
+            productive = False
             # Only short diagnostic lines are relevant. Don't buffer arbitrary tool output.
             parts = chunk.split(b"\n")
             for index, part in enumerate(parts):
                 if len(stderr_pending) + len(part) > 8192:
-                    stderr_overflow = True
+                    stderr_overflow = productive = True
                 if not stderr_overflow:
                     stderr_pending.extend(part)
                 if index + 1 < len(parts):
                     if not stderr_overflow:
-                        on_stderr_line(stderr_pending.decode("utf-8", "replace"))
+                        productive |= on_stderr_line(stderr_pending.decode("utf-8", "replace")) is not False
                     stderr_pending.clear()
                     stderr_overflow = False
+            return productive
 
         try:
             for name in ("stdout", "stderr", "stdin"):
@@ -287,7 +338,7 @@ def run_process(
                 now = time.monotonic()
                 idle_sec, idle_reason = idle_timeout_sec, "idle"
                 if control:
-                    control.publish(last_output)
+                    control.publish(last_output, provisional=max(partial.values(), default=None))
                     idle_sec, idle_reason = control.idle_limit(now)
                 idle_deadline = last_activity + idle_sec if idle_sec else float("inf")
                 total_deadline = (control.deadline if control else start + timeout_sec if timeout_sec else None)
@@ -306,9 +357,12 @@ def run_process(
                         total_deadline = control.deadline
                     elif total_deadline is not None and now >= total_deadline:
                         timeout_reason = "total"
-                    if (not timeout_reason and now >= idle_deadline
-                            and not any(key.data != "stdin" for key, _ in selector.select(0))):
-                        timeout_reason = control.expire_idle(now, last_activity) if control else idle_reason
+                    if not timeout_reason and now >= idle_deadline:
+                        if drained_at_deadline or not any(key.data != "stdin" for key, _ in selector.select(0)):
+                            timeout_reason = control.expire_idle(now, last_activity) if control else idle_reason
+                        drained_at_deadline = True
+                    else:
+                        drained_at_deadline = False
                     if timeout_reason:
                         if control:
                             control.close_deadline()
@@ -335,8 +389,9 @@ def run_process(
                     if not chunk:
                         close_stream(stream)
                         continue
-                    last_activity = time.monotonic()
-                    last_output = last_activity
+                    received = time.monotonic()
+                    if control:
+                        control.last_received = received
                     if name in logs:
                         logs[name].write(chunk)
                         logs[name].flush()
@@ -344,16 +399,27 @@ def run_process(
                     tail.extend(chunk)
                     del tail[:-_TAIL_BYTES]
                     if name == "stdout":
-                        feed_lines(chunk)
+                        productive = feed_lines(chunk)
+                        incomplete = bool(pending)
                     else:
-                        feed_stderr(chunk)
+                        productive = feed_stderr(chunk)
+                        incomplete = bool(stderr_pending)
                         if stream_stderr:
                             sys.stderr.write(decoder.decode(chunk))
                             sys.stderr.flush()
+                    if productive:
+                        last_output = received
+                    if incomplete:
+                        partial[name] = received
+                    else:
+                        partial.pop(name, None)
+                    last_activity = max(last_output or start, max(partial.values(), default=start))
             if pending and on_stdout_line is not None:
-                on_stdout_line(pending.decode("utf-8", "replace"))
+                if on_stdout_line(pending.decode("utf-8", "replace")) is not False:
+                    last_output = max(last_output or start, partial["stdout"])
             if stderr_pending and not stderr_overflow and on_stderr_line is not None:
-                on_stderr_line(stderr_pending.decode("utf-8", "replace"))
+                if on_stderr_line(stderr_pending.decode("utf-8", "replace")) is not False:
+                    last_output = max(last_output or start, partial["stderr"])
             if control:
                 control.publish(last_output, force=True)
             if stream_stderr:
@@ -373,4 +439,4 @@ def run_process(
 
 
 if __name__ == "__main__":
-    os._exit(_guard_worker(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]))
+    os._exit(_guard_worker(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5:]))

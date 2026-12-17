@@ -52,7 +52,9 @@ batonrun check t_00000001 --repeat
 
 当前项目只有一个活动任务时，可用 `batonrun resume --latest -m "继续修复"`。有多个任务时，加 `-a codex` 缩小范围或指定任务号。
 
-同一版本的多批任务可以在派工时加 `--group release-1.2`。用 `batonrun tasks -C . --state awaiting_review` 找出待验收任务，用 `batonrun tasks -C . --group release-1.2 --summary` 汇总耗时和结果。中断后用 `batonrun status t_00000001 --dirty-check` 查看工作树和最近的进度说明。
+同一项目的多个 Codex 只读任务可用 `--permission read-only` 并行评审。并行改代码时用 `--worktree` 隔离。为同一批任务加 `--group release-1.2`，用 `batonrun tasks -C . --group release-1.2 --summary` 查看交付、验收、重连、耗时和提交清单。
+
+一次性调研可加 `start --auto-done`。实现任务可用 `batonrun check t_00000001 --auto-done -- python3 -m unittest`，Worker 和验收都成功才自动结单。中断后用 `batonrun status t_00000001 --dirty-check` 查看工作树和最近的进度说明。
 
 需要取舍时，Leader 提交检查结果、各 Worker 的意见和理由。确认采用后，执行 `batonrun status t_00000001 done --require-check`，该选项会核实这个任务最近一轮是通过的独立检查。长任务可在另一个终端用 `batonrun watch t_00000001` 查看阶段进展和本轮结果。定时汇报、错误恢复和模型选择见[使用手册](docs/cli-guide.md)。
 

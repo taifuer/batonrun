@@ -127,7 +127,7 @@ class ParsedOutput:
 
 @dataclass(kw_only=True)
 class GitReceipt:
-    """Bounded historical metadata. Unknown values stay null, including on old turns."""
+    """Historical metadata. Unknown values stay null, including on old turns."""
     head_before: str | None = None
     head_after: str | None = None
     branch_before: str | None = None
@@ -149,11 +149,19 @@ class GitEvidence(GitReceipt):
     evidence_status: str = "complete"
     warnings: list[str] = field(default_factory=list)
 
+    # Keep the evidence preview small. Store the complete list once, on the turn.
+    additional_commits: list[dict[str, str]] = field(default_factory=list, repr=False)
+
     def receipt(self) -> GitReceipt:
-        return GitReceipt(**{f.name: getattr(self, f.name) for f in fields(GitReceipt)})
+        receipt = GitReceipt(**{f.name: getattr(self, f.name) for f in fields(GitReceipt)})
+        if self.additional_commits:
+            receipt.commits_created = (self.commits_created or []) + self.additional_commits
+        return receipt
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("additional_commits")
+        return data
 
 
 @dataclass

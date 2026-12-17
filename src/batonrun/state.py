@@ -21,8 +21,9 @@ from batonrun.private_files import private_opener, reserve_database
 
 _SCHEMA_VERSION = 6
 # Workflow describes current work, independent of the Leader's lifecycle decision.
-_LAST_STATUS = """CASE WHEN r.agent='agy' AND r.status='ok' AND r.evidence_status='unknown'
-    AND trim(r.summary)='' THEN 'no_reply' ELSE r.status END"""
+_TURN_STATUS = """CASE WHEN {r}.agent='agy' AND {r}.status='ok' AND {r}.evidence_status='unknown'
+    AND trim({r}.summary)='' THEN 'no_reply' ELSE {r}.status END"""
+_LAST_STATUS = _TURN_STATUS.format(r="r")
 _WORKFLOW = f"""CASE WHEN r.status='running' THEN 'running'
     WHEN t.status!='active' THEN t.status WHEN r.id IS NULL THEN 'not_started'
     WHEN r.status='interrupted' THEN 'interrupted'
@@ -585,13 +586,20 @@ class StateStore:
         counts: dict[str, int] = {}
         turns = failures = checks = tools = commits = unknown_tools = unknown_commits = 0
         duration = 0.0
+        passed = reconnects = unknown_reconnects = incomplete_commits = 0
+        retried = set()
+        worker_statuses: dict[str, int] = {}
+        unique: dict[str, dict[str, str]] = {}
+        first = last = None
+        unknown_starts = 0
         if self.db_path.exists():
             with self._connect() as conn:
                 self._recover_interrupted(conn, project=project, task_agent=agent)
-                rows = conn.execute(f"""SELECT t.task_id, {_WORKFLOW} AS workflow, a.action, a.status,
-                    a.duration_sec, a.tools_completed, a.git_json
+                rows = conn.execute(f"""SELECT t.task_id, {_WORKFLOW} AS workflow, a.action,
+                    {_TURN_STATUS.format(r="a")} AS status, a.duration_sec, a.tools_completed, a.git_json,
+                    a.reconnect_count, a.evidence_status, julianday(a.created_at) AS started
                     FROM tasks t LEFT JOIN turns r ON r.task_id=t.task_id AND r.turn_number=t.turns_count
-                    LEFT JOIN turns a ON a.task_id=t.task_id {where} ORDER BY t.task_id""", params)
+                    LEFT JOIN turns a ON a.task_id=t.task_id {where} ORDER BY t.task_id,a.turn_number""", params)
                 previous = None
                 for row in rows:
                     if row["task_id"] != previous:
@@ -603,20 +611,96 @@ class StateStore:
                     turns += 1
                     if row["status"] == "running":
                         continue
-                    failures += row["status"] != "ok"
+                    status_key = row["status"]
+                    failures += status_key != "ok"
                     duration += row["duration_sec"]
+                    if row["started"] is None or row["evidence_status"] == "unknown":
+                        unknown_starts += 1
+                    else:
+                        start = row["started"] * 86400
+                        end = start + row["duration_sec"]
+                        first = start if first is None else min(start, first)
+                        last = end if last is None else max(end, last)
                     if row["action"] == "check":
                         checks += 1
+                        passed += status_key == "ok"
                         continue
-                    count = json.loads(row["git_json"]).get("commit_count")
+                    worker_statuses[status_key] = worker_statuses.get(status_key, 0) + 1
+                    unknown_reconnects += row["reconnect_count"] is None
+                    if row["reconnect_count"]:
+                        reconnects += row["reconnect_count"]
+                        retried.add(row["task_id"])
+                    git = json.loads(row["git_json"])
+                    count = git.get("commit_count")
+                    entries = git.get("commits_created") or []
                     unknown_commits += count is None
+                    incomplete_commits += count is not None and len(entries) < count
                     commits += count or 0
+                    for entry in entries:
+                        unique[entry["hash"]] = entry
                     unknown_tools += row["tools_completed"] is None
                     tools += row["tools_completed"] or 0
+        success = worker_statuses.get("ok", 0)
+        span = round(last - first, 2) if first is not None and not unknown_starts else None
         return dict(group=group, task_count=sum(counts.values()), states=counts, turn_count=turns,
-                    failed_turn_count=failures, finished_checks=checks, cumulative_duration_sec=round(duration, 2),
-                    tools_completed=tools, commit_count=commits, unknown_tool_turns=unknown_tools,
-                    unknown_commit_turns=unknown_commits)
+                    failed_turn_count=failures, worker_statuses=worker_statuses, successful_worker_turns=success,
+                    failed_worker_turns=sum(worker_statuses.values()) - success,
+                    finished_checks=checks, passed_checks=passed, failed_checks=checks - passed,
+                    check_pass_rate=round(passed / checks, 4) if checks else None,
+                    cumulative_duration_sec=round(duration, 2), wall_span_sec=span,
+                    reconnect_count=reconnects, reconnected_task_count=len(retried),
+                    unknown_reconnect_turns=unknown_reconnects, tools_completed=tools,
+                    commit_count=commits, commits_created=list(unique.values()), unique_commit_count=len(unique),
+                    commits_complete=not (unknown_commits or incomplete_commits), partial_commit_turns=incomplete_commits,
+                    unknown_tool_turns=unknown_tools, unknown_commit_turns=unknown_commits)
+
+    @staticmethod
+    def _completion_blocker(conn: sqlite3.Connection, task_id: str, require_check: bool) -> str | None:
+        """Call inside the transaction that records the final turn or closes the group."""
+        latest = conn.execute("""SELECT action, status, exit_code FROM turns
+            WHERE task_id=? ORDER BY turn_number DESC LIMIT 1""", (task_id,)).fetchone()
+        if not latest:
+            return "not_started"
+        if latest["status"] == "running":
+            return "running"
+        if latest["action"] == "check" and (latest["status"] != "ok" or latest["exit_code"] != 0):
+            return "check_" + latest["status"]
+        worker = conn.execute(f"""SELECT {_LAST_STATUS}, exit_code FROM turns r WHERE task_id=?
+            AND action!='check' ORDER BY turn_number DESC LIMIT 1""", (task_id,)).fetchone()
+        if not worker:
+            return "missing_worker"
+        if worker[0] != "ok":
+            return "worker_" + worker[0]
+        if worker[1] != 0:
+            return "worker_exit"
+        if require_check and latest["action"] != "check":
+            return "needs_check"
+        return None
+
+    def complete_group(self, *, project_dir: str, group: str, agent: str | None,
+                       require_check: bool, dry_run: bool) -> dict[str, Any]:
+        if not group or not group.strip():
+            raise ValueError("Group completion requires --group NAME.")
+        project = str(Path(project_dir).expanduser().resolve())
+        where, params = self._filters(project, agent, group, None)
+        eligible, skipped = [], []
+        with self._connect() as conn:
+            if not dry_run:
+                self._recover_interrupted(conn, project=project, task_agent=agent)
+            conn.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+            rows = conn.execute(f"SELECT t.task_id, t.status FROM tasks t {where} ORDER BY t.task_id", params)
+            for task_id, status in rows.fetchall():
+                reason = status if status != "active" else self._completion_blocker(conn, task_id, require_check)
+                if reason:
+                    skipped.append(dict(task_id=task_id, reason=reason))
+                else:
+                    eligible.append(task_id)
+            if not dry_run:
+                now = utc_now()
+                conn.executemany("UPDATE tasks SET status='done', updated_at=? WHERE task_id=? AND status='active'",
+                                 [(now, tid) for tid in eligible])
+        return dict(group=group, project_dir=project, agent=agent, dry_run=dry_run, require_check=require_check,
+                    eligible=eligible, changed=[] if dry_run else eligible, skipped=skipped)
 
     def last_check(self, task_id: str) -> TurnRecord:
         """Select the same independent check for review and for replay."""
@@ -772,6 +856,7 @@ class StateStore:
     @contextmanager
     def running_turn(
         self, turn: TurnRecord, *, new_task: TaskRecord | None = None, relocate_from: str | None = None,
+        auto_done: bool = False,
     ) -> Iterator[TurnRecord]:
         # A separate lease survives log rotation and identifies this exact wrapper
         # instance even across PID reuse or a reboot. Only the parent holds it.
@@ -802,7 +887,7 @@ class StateStore:
                 turn.evidence_status = "partial"
                 raise
             finally:
-                self._finish_turn(turn)
+                self._finish_turn(turn, auto_done=auto_done)
                 lease.unlink(missing_ok=True)
 
     def record_dispatch(self, turn: TurnRecord, *, reopen: bool) -> None:
@@ -852,7 +937,7 @@ class StateStore:
                 conn.execute("UPDATE tasks SET active_session_id=NULL, updated_at=? WHERE task_id=? AND turns_count=?",
                              (utc_now(), turn.task_id, turn.turn_number))
 
-    def _finish_turn(self, turn: TurnRecord) -> None:
+    def _finish_turn(self, turn: TurnRecord, *, auto_done: bool = False) -> None:
         # SQLite TEXT cannot represent isolated surrogates in provider/error text.
         # Path lists use reversible JSON escaping in _turn_values.
         turn.summary = display_text(turn.summary)
@@ -864,6 +949,16 @@ class StateStore:
             if updated.rowcount != 1:
                 raise RuntimeError(f"Turn {turn.turn_number} of {turn.task_id} is already finalized")
             self._finish_task(conn, turn)
+            if auto_done and turn.action in ("start", "check") and turn.status == "ok" and turn.exit_code == 0:
+                reason = self._completion_blocker(conn, turn.task_id, require_check=turn.action == "check")
+                if not reason:
+                    changed = conn.execute("""UPDATE tasks SET status='done'
+                        WHERE task_id=? AND turns_count=? AND status='active'""", (turn.task_id, turn.turn_number))
+                    if not changed.rowcount:
+                        reason = "task no longer active or turn superseded"
+                if reason:
+                    turn.warnings.append(f"Auto-done skipped: {reason}")
+                    conn.execute("UPDATE turns SET warnings_json=? WHERE id=?", (json.dumps(turn.warnings), turn.id))
 
     @staticmethod
     def _session_from_log(

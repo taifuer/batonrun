@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
-from batonrun.adapters.base import BaseAdapter, CommandSpec, MessageWindow, OutputParser, jsonl_history_size
+from batonrun.adapters.base import BaseAdapter, CommandSpec, MessageWindow, OutputParser, activity_preview, jsonl_history_size
 from batonrun.adapters.codex_cache import RolloutCache, file_signature
 from batonrun.models import RunRequest, SessionInfo, SessionMessage, SessionTranscript
 from batonrun.state import get_batonrun_home
@@ -121,6 +121,23 @@ class CodexOutput(OutputParser):
         self.loopback_denied = False
         self._retry_counts = {"stdout": Counter(), "stderr": Counter()}
         self._retry_messages: dict[str, None] = {}
+        self._last_retry_at: str | None = None
+        self._last_retry: str | None = None
+        self._retry_reason = ""
+        self._same_reason = self._consecutive = 0
+
+    def reconnect_fields(self) -> dict[str, Any]:
+        return dict(last_reconnect_at=self._last_retry_at, last_reconnect_message=self._last_retry,
+                    consecutive_reconnects=self._consecutive, stalled_reconnect_loop=self._same_reason >= 2)
+
+    def productive_event(self, event: dict[str, Any]) -> bool:
+        kind = event.get("type")
+        if kind in ("error", "turn.failed"):
+            return False
+        if kind in ("item.started", "item.updated", "item.completed", "turn.completed"):
+            self._same_reason = self._consecutive = 0
+        # Repeated connection headers are not evidence of progress.
+        return not self._consecutive or kind not in ("thread.started", "turn.started")
 
     def refresh_model(self, *, final: bool = False) -> None:
         # Some exec versions only report the model and effort in the local rollout.
@@ -220,11 +237,37 @@ class CodexOutput(OutputParser):
         other = self._retry_counts["stderr" if stream == "stdout" else "stdout"]
         if counts[attempt] > other[attempt]:
             self.reconnect_count += 1
+            self._consecutive += 1
+            reason = message.strip()[match.end():].strip().casefold()
+            self._same_reason = self._same_reason + 1 if reason == self._retry_reason else 1
+            self._retry_reason = reason
+            self._last_retry_at = datetime.now(timezone.utc).isoformat()
+            self._last_retry = activity_preview(message, 320)
         self._retry_messages[message.strip()] = None
         return True
 
-    def stderr_line(self, line: str) -> None:
-        self._record_retry(line, "stderr")
+    def feed(self, line: str) -> bool:
+        if not line.strip() or self._record_retry(line, "stdout"):
+            return False
+        return super().feed(line)
+
+    def stderr_line(self, line: str) -> bool:
+        if line.lstrip().startswith("{"):
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                event = None
+            if isinstance(event, dict) and event.get("type") in ("error", "turn.failed"):
+                self._record_retry(self._error_message(event), "stderr")
+                return False
+        return not self._record_retry(line, "stderr") and bool(line.strip())
+
+    @staticmethod
+    def _error_message(event: dict[str, Any]) -> str:
+        error = event.get("error")
+        if isinstance(error, dict):
+            error = error.get("message") or json.dumps(error, ensure_ascii=False)
+        return str(error or event.get("message") or event)
 
     def event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -293,10 +336,7 @@ class CodexOutput(OutputParser):
                 self.parsed.usage = event["usage"]
             self.final_reply_seen = bool(self.parsed.final_message)
         elif kind in ("turn.failed", "error"):
-            error = event.get("error")
-            if isinstance(error, dict):
-                error = error.get("message") or json.dumps(error, ensure_ascii=False)
-            message = str(error or event.get("message") or event)
+            message = self._error_message(event)
             if kind == "turn.failed" or not self._record_retry(message, "stdout"):
                 self.parsed.errors.append(message)
                 self.result_reason = "provider_error"

@@ -68,6 +68,12 @@ def _read(turn: TurnInfo | TurnRecord, suffix: str) -> dict:
             if (isinstance(data.get("rollout_bytes"), int) and data["rollout_bytes"] >= 0
                     and isinstance(data.get("rollout_updated_at"), str)):
                 result.update(rollout_bytes=data["rollout_bytes"], rollout_updated_at=data["rollout_updated_at"])
+            for key in ("last_productive_activity_at", "last_reconnect_at", "last_reconnect_message"):
+                if key in data and (data[key] is None or isinstance(data[key], str)):
+                    result[key] = activity_preview(data[key], 320) if data[key] else None
+            if type(data.get("consecutive_reconnects")) is int and data["consecutive_reconnects"] >= 0:
+                result.update(consecutive_reconnects=data["consecutive_reconnects"],
+                              stalled_reconnect_loop=data.get("stalled_reconnect_loop") is True)
             counts = data.get("tool_counts_by_type")
             if (isinstance(counts, dict) and counts.keys() <= TOOL_CATEGORIES
                     and all(type(n) is int and n >= 0 for n in counts.values())):
@@ -220,10 +226,18 @@ def progress_fields(turn: TurnInfo | TurnRecord | None, alerts: DeadlineAlerts |
     return data
 
 
+def activity_fields(turn: TurnRecord) -> dict[str, Any]:
+    """Also expose the final activity snapshot on short and full receipts."""
+    data = _read(turn, ".progress.json") if turn.stdout_log else {}
+    return {k: data[k] for k in ("last_productive_activity_at", "last_reconnect_at",
+                                  "last_reconnect_message", "consecutive_reconnects",
+                                  "stalled_reconnect_loop") if k in data}
+
+
 class TurnControl:
     def __init__(self, turn: TurnRecord, deadline: float | None, parser: OutputParser | None = None,
                  *, grace: float = 0, max_grace: float | None = None, heartbeat_sec: float = 0,
-                 on_publish: Callable[[], None] | None = None) -> None:
+                 heartbeat_file: Path | None = None, on_publish: Callable[[], None] | None = None) -> None:
         self.turn = turn
         self.original = self.deadline = deadline
         self.parser = parser
@@ -234,7 +248,12 @@ class TurnControl:
         self._grace_used = 0.0
         self._grants = 0
         self._granted_at_completion = 0
-        self._heartbeat_sec = heartbeat_sec
+        self._heartbeat_sec = heartbeat_sec or (60 if heartbeat_file else 0)
+        self._heartbeat_path = heartbeat_file
+        self._heartbeat_stream = None
+        self._reported_stall = False
+        self.last_received: float | None = None
+        self._productive: float | None = None
         self._alerts = DeadlineAlerts()
         self._next_write = 0.0
         self._next_read = 0.0
@@ -258,6 +277,12 @@ class TurnControl:
                     grace_used_sec=0.0, max_grace_sec=self.max_grace,
                     deadline_at=self._epoch_offset + self.original if self.original is not None else None)
         _write(_sidecar(self.turn, ".control.json"), data)
+        if self._heartbeat_path is not None:
+            try:
+                self._heartbeat_stream = open(self._heartbeat_path, "x", encoding="utf-8", opener=private_opener)
+            except OSError:
+                self.close_deadline()
+                raise
         return self
 
     def start_idle(self, start: float, base: float, tool: float | None, reasoning: float | None) -> None:
@@ -301,9 +326,19 @@ class TurnControl:
             self._close_locked()
             return reason
 
-    def publish(self, last_output: float | None, *, force: bool = False) -> None:
+    def _timestamp(self, value: float | None) -> str | None:
+        if value is not None:
+            return datetime.fromtimestamp(self._epoch_offset + value, timezone.utc).isoformat()
+        return None
+
+    def publish(self, last_output: float | None, *, force: bool = False, provisional: float | None = None) -> None:
         if last_output is not None:
-            self._last_activity = last_output
+            self._productive = last_output
+        self._last_activity = self._productive
+        if provisional is not None:
+            self._last_activity = max(provisional, self._productive or provisional)
+        if self.parser and self.parser.reconnect_count != (self._snapshot or {}).get("reconnect_count", 0):
+            force = True
         now = time.monotonic()
         if not force and now < self._next_write:
             return
@@ -319,14 +354,30 @@ class TurnControl:
                         events_seen=parser.parsed.event_count if parser else 0, reconnect_count=parser.reconnect_count if parser else 0,
                         last_activity=activity_preview(parser.last_activity) if parser else "", truncated=False,
                         idle_since=self._epoch_offset + since if since is not None else None,
-                        last_activity_at=datetime.fromtimestamp(self._epoch_offset + activity, timezone.utc).isoformat()
-                        if activity is not None else None)
+                        last_activity_at=self._timestamp(self.last_received or activity),
+                        last_productive_activity_at=self._timestamp(self._productive))
         if parser:
+            snapshot.update(parser.reconnect_fields())
             snapshot.update(parser.progress_messages())
             snapshot.update(parser.rollout_activity)
         if snapshot != self._snapshot:
             _write(_sidecar(self.turn, ".progress.json"), snapshot)
             self._snapshot = snapshot
+
+    def emit(self, message: dict[str, Any]) -> None:
+        try:
+            print(display_text(json.dumps(message, ensure_ascii=False)),
+                  file=self._heartbeat_stream or sys.stderr, flush=True)
+        except (OSError, ValueError):
+            self._heartbeat_sec = 0
+            self.turn.warnings.append("Could not write heartbeat. Monitoring output disabled.")
+
+    def warn(self, message: str) -> None:
+        if self._heartbeat_sec:
+            self.emit(dict(event="warning", task_id=self.turn.task_id, turn_number=self.turn.turn_number,
+                           message=message))
+        else:
+            print(display_text(f"WARNING: {message}"), file=sys.stderr, flush=True)
 
     def heartbeat(self, now: float) -> None:
         if not self._heartbeat_sec or self._closed or self._idle_start is None:
@@ -335,9 +386,13 @@ class TurnControl:
         since = self._last_activity if self._last_activity is not None else self._idle_start
         total = self._total_limit + (self.deadline - self.original) if self.original is not None else None
         times = _timeout_fields(now, self.deadline, total, since, limit, reason, self._alerts)
+        reconnect = self.parser.reconnect_fields() if self.parser else {}
+        stalled = reconnect.get("stalled_reconnect_loop", False)
+        notify = stalled and not self._reported_stall
+        self._reported_stall = stalled
         if now >= self._next_heartbeat:
             self._next_heartbeat = now + self._heartbeat_sec
-        elif not times["timeout_alert"]:
+        elif not times["timeout_alert"] and not notify:
             return
         parser = self.parser
         message = dict(event="heartbeat", task_id=self.turn.task_id, turn_number=self.turn.turn_number,
@@ -345,13 +400,11 @@ class TurnControl:
                        phase="tool" if parser is None or parser.current_tool else "reasoning",
                        tools_completed=parser.tools_completed if parser else 0,
                        reconnect_count=parser.reconnect_count if parser else 0,
-                       last_agent_message=parser.last_agent_message if parser else None, **times)
+                       last_agent_message=parser.last_agent_message if parser else None,
+                       last_productive_activity_at=self._timestamp(self._productive), **reconnect, **times)
         if parser:
             message.update(parser.rollout_activity)
-        try:
-            print(display_text(json.dumps(message, ensure_ascii=False)), file=sys.stderr, flush=True)
-        except (OSError, ValueError):
-            self._heartbeat_sec = 0  # Losing an observer must not end the worker.
+        self.emit(message)
 
     def total_expired(self, now: float, *, allow_grace: bool) -> bool:
         if self.deadline is None:
@@ -413,6 +466,11 @@ class TurnControl:
         self._closed = True
 
     def __exit__(self, *exc: object) -> None:
+        if self._heartbeat_stream:
+            try:
+                self._heartbeat_stream.close()
+            except OSError:
+                self.turn.warnings.append("Could not flush the heartbeat file.")
         self.close_deadline()
         self.publish(None, force=True)
         if self._grants:

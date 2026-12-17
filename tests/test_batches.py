@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,31 @@ sid = sys.argv[-2] if "resume" in sys.argv else str(uuid.uuid4())
 emit("thread.started", thread_id=sid)
 emit("turn.started", turn_id="mine")
 reply = "Done"
+if prompt == "batch":
+    for i in range(7):
+        subprocess.run(["git", "commit", "--allow-empty", "-qm", f"batch {i}"], check=True)
+if prompt == "report":
+    reply = "报告" * 1100 + "[file](sandbox:/mnt/data/result.txt)"
+if prompt == "shared":
+    tmp = Path(os.environ["TMPDIR"])
+    reply = json.dumps([str(tmp), tmp.stat().st_mode & 0o7777, sorted(os.sched_getaffinity(0))])
+if prompt == "hold":
+    gate = Path(os.environ["CODEX_HOME"])
+    gate.mkdir(exist_ok=True)
+    (gate / "ready").touch()
+    for _ in range(200):
+        if (gate / "finish").exists(): break
+        time.sleep(.05)
+if prompt.startswith("loop"):
+    for n in range(1, 5):
+        time.sleep(.2)
+        msg = f"Reconnecting... {n}/5 (idle timeout waiting for websocket)"
+        if prompt != "loop-stderr":
+            emit("error", message=msg)
+        if prompt != "loop-stdout":
+            print(msg, file=sys.stderr, flush=True)
+        if prompt == "loop-recovered" and n == 2: break
+    if prompt != "loop-recovered": time.sleep(3)
 if prompt == "commit":
     Path("worker.txt").write_text("new")
     subprocess.run(["git", "add", "worker.txt"], check=True)
@@ -108,6 +134,207 @@ class BatchTests(unittest.TestCase):
 
     def start(self, prompt, *args, code=0):
         return self.query("start", "-a", "codex", "-m", prompt, "--compact", *args, code=code)
+
+    def test_reconnect_stall_activity_and_file_heartbeat(self):
+        for mode in ("loop", "loop-stdout", "loop-stderr"):
+            heartbeat = self.root / (mode + ".jsonl")
+            proc = self.cli("start", "-a", "codex", "-m", mode, "--json", "--compact",
+                            "--heartbeat-file", heartbeat, "--reasoning-idle-timeout", ".95", "--timeout", "6",
+                            "--auto-done", "--group", "stalls", code=1)
+            receipt = json.loads(proc.stdout + proc.stderr)
+            self.assertEqual(receipt["timeout_reason"], "reasoning_idle")
+            self.assertEqual(receipt["task_status"], "active")
+            self.assertEqual(receipt["recovery"]["next_action"], "inspect_then_split")
+            self.assertLess(receipt["duration_sec"], 1.65)
+            self.assertEqual(receipt["reconnect_count"], 4)
+            self.assertEqual(heartbeat.stat().st_mode & 0o777, 0o600)
+            beats = [json.loads(line) for line in heartbeat.read_text().splitlines()]
+            alert = next(b for b in beats if b.get("stalled_reconnect_loop"))
+            self.assertEqual(alert["consecutive_reconnects"], 2)
+            self.assertGreater(alert["idle_elapsed_sec"], .35)
+            self.assertIn("websocket", alert["last_reconnect_message"])
+            self.assertLess(alert["last_productive_activity_at"], alert["last_reconnect_at"])
+            tid = receipt["task_id"]
+            for data in (receipt, self.query("show", tid, "--compact"), self.query("progress", tid)):
+                self.assertTrue(data["stalled_reconnect_loop"])
+                self.assertEqual(data["last_reconnect_at"], receipt["last_reconnect_at"])
+            resumed = self.query("resume", tid, "-m", "loop-recovered", "--compact")
+            self.assertIn("--seed-summary FILE", resumed["warnings"][0])
+            self.assertEqual((resumed["status"], resumed["consecutive_reconnects"]), ("ok", 0))
+            self.assertFalse(resumed["stalled_reconnect_loop"])
+        summary = self.query("tasks", "--summary", "--group", "stalls")
+        self.assertEqual(summary["worker_statuses"], {"ok": 3, "timeout": 3})
+        self.assertEqual((summary["reconnect_count"], summary["reconnected_task_count"]), (18, 3))
+
+    def test_large_rollout_and_configurable_reply(self):
+        result = self.start("report", "--summary-chars", "2000")
+        self.assertEqual(len(result["summary"]), 2000)
+        self.assertTrue(result["summary_truncated"])
+        self.assertIn("absolute local path", str(result["warnings"]))
+        self.assertIn("sandbox:", Path(result["last_md"]).read_text())
+        tid = result["task_id"]
+        hidden = self.query("show", tid, "--compact", "--summary-chars", "0")
+        self.assertEqual(hidden["summary"], "")
+        self.assertGreater(hidden["summary_chars"], 2200)
+        path = self.root / "native" / "sessions" / ("rollout-" + result["session_id"] + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as fp:
+            fp.truncate(3 * 1024 * 1024)
+        proc = self.cli("resume", tid, "-m", "more", "--json")
+        self.assertIn("Large resume log", proc.stderr)
+        self.assertIn("--auto-seed", json.loads(proc.stdout)["turn"]["warnings"][0])
+        self.cli("start", "-a", "codex", "-m", "unused", "--summary-chars", "50", "--json", code=1)
+        self.cli("show", tid, "--compact", "--summary-chars", "-1", "--json", code=1)
+        self.assertEqual(len(self.query("tasks")), 1)
+
+    def test_done_only_on_success_and_group_preview(self):
+        def new(prompt, *flags, code=0):
+            return self.start(prompt, "--group", "rel", *flags, code=code)
+
+        def check(tid, *flags, ok=True):
+            result = self.cli("check", tid, *flags, "--json", "--", "true" if ok else "false", code=0 if ok else 1)
+            return json.loads(result.stdout)
+
+        done = new("retry-ok", "--auto-done")
+        self.assertEqual(done["task_status"], "done")
+        empty = new("empty", "--auto-done", code=1)
+        self.assertEqual(empty["task_status"], "active")
+        after_empty = check(empty["task_id"], "--auto-done")
+        self.assertIn("worker_no_reply", str(after_empty["warnings"]))
+        self.assertEqual(after_empty["task_status"], "active")
+        verified = new("done")["task_id"]
+        check(verified)
+        stale = new("stale")["task_id"]
+        check(stale)
+        self.query("resume", stale, "-m", "later")
+        failed = new("failed")["task_id"]
+        self.assertEqual(check(failed, "--auto-done", ok=False)["task_status"], "active")
+        repeat = new("repeat")["task_id"]
+        check(repeat)
+        replay = self.query("check", repeat, "--repeat", "--auto-done", "--compact")
+        self.assertEqual(replay["task_status"], "done")
+        archived = new("archived")["task_id"]
+        self.query("status", archived, "archived")
+        self.assertEqual(check(archived, "--auto-done")["task_status"], "archived")
+        other = self.start("other", "--group", "other")["task_id"]
+        preview = self.query("status", "--group", "rel", "done", "--require-check", "--dry-run")
+        self.assertEqual(preview["eligible"], [verified])
+        self.assertEqual(preview["changed"], [])
+        reasons = {s["task_id"]: s["reason"] for s in preview["skipped"]}
+        self.assertEqual(reasons[stale], "needs_check")
+        self.assertEqual(reasons[archived], "archived")
+        self.assertEqual(reasons[failed], "check_error")
+        self.assertEqual(reasons[done["task_id"]], "done")
+        self.assertNotIn(other, reasons)
+        closed = self.query("status", "-C", ".", "--group", "rel", "--set", "done", "--require-check")
+        self.assertEqual(closed["changed"], [verified])
+        self.assertEqual(self.query("status", "--group", "rel", "done")["changed"], [stale])
+        stats = self.query("tasks", "-C", ".", "--group", "rel", "--summary")
+        self.assertEqual((stats["passed_checks"], stats["failed_checks"]), (6, 1))
+        self.assertAlmostEqual(stats["check_pass_rate"], 6/7, places=4)
+        self.assertEqual(stats["failed_worker_turns"], 1)
+        self.assertEqual(stats["states"]["done"], 4)
+        self.assertGreater(stats["wall_span_sec"], 0)
+        self.cli("status", "--dry-run", code=1)
+
+    def test_commit_history_not_limited_to_preview(self):
+        run = self.start("batch", "--group", "release")
+        self.assertEqual((len(run["commits_created"]), run["commits_omitted"]), (5, 2))
+        report = self.query("tasks", "--summary", "--group", "release")
+        self.assertTrue(report["commits_complete"])
+        self.assertEqual(report["unique_commit_count"], 7)
+        self.assertEqual({c["subject"] for c in report["commits_created"]}, {f"batch {i}" for i in range(7)})
+        # Older receipts retained only the first five hashes. Repeated hashes
+        # still count per turn, but must appear only once in the release list.
+        other = self.start("short", "--group", "release")
+        with closing(sqlite3.connect(self.home / "state.db")) as db, db:
+            old = json.dumps(dict(commit_count=7, commits_created=run["commits_created"]))
+            db.execute("UPDATE turns SET git_json=? WHERE task_id=?", (old, run["task_id"]))
+            repeated = json.dumps(dict(commit_count=1, commits_created=run["commits_created"][:1]))
+            db.execute("UPDATE turns SET git_json=? WHERE task_id=?", (repeated, other["task_id"]))
+        mixed = self.query("tasks", "--summary", "--group", "release")
+        self.assertEqual((mixed["commit_count"], mixed["unique_commit_count"]), (8, 5))
+        self.assertEqual(mixed["partial_commit_turns"], 1)
+        self.assertFalse(mixed["commits_complete"])
+
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "requires Linux CPU affinity")
+    def test_resource_controls_reach_worker_and_check(self):
+        cpu = min(os.sched_getaffinity(0))
+        flags = ("--cpus", f"{cpu}-{cpu},{cpu}", "--isolated-tmpdir", self.root, "--isolated-tmpdir-shared")
+        started = self.start("shared", *flags)
+        tid = started["task_id"]
+        for result in (started, self.query("resume", tid, "-m", "shared", *flags, "--compact"),
+                       self.query("fork", "-a", "codex", "--from", "parent", "-m", "shared", *flags, "--compact")):
+            tmp, mode, cpus = json.loads(result["summary"])
+            self.assertEqual((mode, cpus), (0o1777, [cpu]))
+            self.assertFalse(Path(tmp).exists())
+        if shutil.which("ionice"):
+            script = ("import os,subprocess; print(sorted(os.sched_getaffinity(0)),"
+                      " oct(os.stat(os.environ['TMPDIR']).st_mode & 0o7777),"
+                      " subprocess.check_output(['ionice'], text=True).strip())")
+            result = self.cli("check", tid, *flags, "--ionice-idle", "--json", "--compact",
+                              "--summary-chars", "100", "--", sys.executable, "-c", script)
+            self.assertEqual(json.loads(result.stdout)["summary"].strip(), f"[{cpu}] 0o1777 idle")
+            last = self.cli("check", tid, *flags, "--ionice-idle", "--repeat", "--json", "--compact", "--summary-chars", "1")
+            self.assertEqual(json.loads(last.stdout)["summary"], "…")
+        for value in ("", "1:4", "3-2", "0-999999999", str(max(os.sched_getaffinity(0)) + 1)):
+            self.assertIn("--cpus", self.start("invalid", "--cpus", value, code=1)["error"])
+        self.assertEqual(len(self.query("tasks")), 2)
+
+    def test_heartbeat_file_is_new_and_check_flags_do_not_leak(self):
+        path = self.root / "beat"
+        proc = self.cli("start", "-a", "codex", "-m", "done", "--heartbeat-file", path,
+                        "--reasoning-idle-timeout", "300", "--effort", "xhigh", "--json", "--compact")
+        self.assertFalse(proc.stderr)
+        tid = json.loads(proc.stdout)["task_id"]
+        self.assertEqual(json.loads(path.read_text())["event"], "warning")
+        saved = path.read_bytes()
+        link = self.root / "link"
+        link.symlink_to(path)
+        for target in (path, link, self.root / "missing" / "file"):
+            self.assertIn("--heartbeat-file", self.start("invalid", "--heartbeat-file", target, code=1)["error"])
+        self.assertEqual(saved, path.read_bytes())
+        beat = self.root / "check.jsonl"
+        self.start("invalid", "--task-id-file", beat, "--heartbeat-file", beat, code=1)
+        self.assertFalse(beat.exists())
+        cmd = (sys.executable, "-c", "import sys,time;time.sleep(.35);print(*sys.argv[1:])", "--cpus", "child")
+        check = self.cli("check", tid, "--heartbeat-file", beat, "--heartbeat-sec", ".1", "--json", "--compact", "--", *cmd)
+        self.assertEqual(json.loads(check.stdout + check.stderr)["summary"].strip(), "--cpus child")
+        self.assertEqual(json.loads(beat.read_text().splitlines()[0])["event"], "heartbeat")
+        self.assertEqual(len(self.query("tasks")), 1)
+
+    def test_concurrent_readers_exclude_same_session_writers_and_checks(self):
+        gate = self.root / "native"
+        readonly = ("--permission", "read-only", "--lock-wait", "0")
+        cmd = [CLI, "start", "-a", "codex", "-m", "hold", "--group", "held", *readonly, "--json"]
+        with subprocess.Popen(cmd, cwd=self.repo, env=self.env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                for _ in range(100):
+                    if (gate / "ready").is_file() or proc.poll() is not None:
+                        break
+                    time.sleep(.05)
+                self.assertTrue((gate / "ready").exists())
+                running = self.query("status", "--group", "held")[0]
+                tid = running["task_id"]
+                other = self.start("independent", *readonly)
+                self.assertEqual(other["status"], "ok")
+                for flags in (("--permission", "write"), ("--permission", "auto"), ("--permission", "yolo"),
+                              ("--permission", "read-only", "--extra-arg=--flag"),
+                              ("--permission", "read-only", "--add-dir", str(self.root))):
+                    result = self.start("blocked", *flags, "--lock-wait", "0", code=1)
+                    self.assertIn("Workdir is busy", result["error"])
+                blocked = self.query("resume", tid, "-m", "blocked", *readonly, code=1)
+                self.assertIn("Workdir is busy", blocked["error"])
+                self.assertIn("Workdir is busy", self.cli("check", other["task_id"], "--lock-wait", "0",
+                                                          "--", "true", code=1).stderr)
+                report = self.query("status", "--group", "held", "done")
+                self.assertEqual(report["skipped"], [{"task_id": tid, "reason": "running"}])
+            finally:
+                (gate / "finish").touch()
+                out, err = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual(self.query("resume", tid, "-m", "later", *readonly)["turn"]["turn_number"], 2)
 
     def test_group_scope_review_history_and_summary(self):
         first = self.start("commit", "--group", "v1")

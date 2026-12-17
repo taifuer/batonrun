@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 from batonrun.adapters import all_adapters, get_adapter
 from batonrun.adapters.codex import CodexOutput, loopback_error
 from batonrun.adapters.base import BaseAdapter, activity_preview, build_context_seed_prompt, format_transcript_markdown
-from batonrun.control import DeadlineAlerts, TurnControl, extend_turn, progress_fields
+from batonrun.control import DeadlineAlerts, TurnControl, activity_fields, extend_turn, progress_fields
 from batonrun.diagnostics import probe_auth, storage_permissions
 from batonrun.git_ops import (
     capture_snapshot,
@@ -131,6 +131,10 @@ def recovery_advice(task: TaskRecord, turn: TurnRecord) -> dict[str, Any] | None
         hint = (f"No verified worker session is available. Inspect this turn and its workdir. "
                 f"If a new dispatch is appropriate, run {turn.action} again "
                 "with a fresh receipt path if using --task-id-file.")
+    if fields.get("stalled_reconnect_loop") and task.turns_count == turn.turn_number:
+        action = "inspect_then_split"
+        hint = ("Repeated reconnects without progress. Inspect the workdir and logs. "
+                "Split the work into smaller start tasks or fork with a reviewed --seed-summary FILE.")
     if kind == "incomplete":
         hint = "Missing completion event. Verify any saved reply and changes before retrying. " + hint
     if kind == "no_reply":
@@ -145,6 +149,7 @@ def recovery_advice(task: TaskRecord, turn: TurnRecord) -> dict[str, Any] | None
 
 def turn_details(task: TaskRecord, turn: TurnRecord) -> dict[str, Any]:
     data = turn.to_dict()
+    data.update(activity_fields(turn))
     advice = recovery_advice(task, turn)
     if advice:
         data["recovery"] = advice
@@ -285,7 +290,8 @@ class BatonrunService:
     @contextmanager
     def _locked_task(
         self, task: TaskRecord, deadline: float | None, lock_wait_sec: float | None, *, new: bool = False,
-    ) -> Iterator[tuple[TaskRecord, int]]:
+        shared: bool = False,
+    ) -> Iterator[tuple[TaskRecord, tuple[int, ...]]]:
         workdir = Path(task.workdir)
         if not workdir.is_dir():
             raise FileNotFoundError(f"Workdir for task {task.task_id} is missing: {workdir}")
@@ -293,13 +299,21 @@ class BatonrunService:
         wait_sec = 10.0 if lock_wait_sec is None else lock_wait_sec
         if deadline is not None:
             wait_sec = min(wait_sec, self._remaining(deadline))
-        with workdir_lock(self.store.locks_root, lock_dir, wait_sec=wait_sec) as lock_fd:
+        until = time.monotonic() + wait_sec
+        with ExitStack() as stack:
+            locks = self.store.locks_root
+            fds = [stack.enter_context(workdir_lock(locks, lock_dir, wait_sec, shared=shared))]
+            if shared:
+                # The same native session always resolves to its enrolled task.
+                # Hold this second lock even before start publishes its session ID.
+                remaining = max(0.0, until - time.monotonic())
+                fds.append(stack.enter_context(workdir_lock(locks, lock_dir, remaining, task_id=task.task_id)))
             current = task if new else self.store.get_task(task.task_id)
             if current is None:
                 raise KeyError(f"Task not found: {task.task_id}")
             if not workdir.is_dir() or Path(current.workdir) != workdir:
                 raise RuntimeError(f"Task workdir changed while waiting for the lock: {workdir}")
-            yield current, lock_fd
+            yield current, tuple(fds)
 
     @contextmanager
     def _new_task(
@@ -404,7 +418,8 @@ class BatonrunService:
         expected_turn: int | None = None,
     ) -> ExecutionReport:
         new = action in ("start", "fork") or enroll or relocate_from is not None
-        with self._locked_task(task, deadline, lock_wait_sec, new=new) as (task, lock_fd), ExitStack() as guards:
+        shared = adapter.name == "codex" and permission == "read-only" and not (extra_args or add_dirs)
+        with self._locked_task(task, deadline, lock_wait_sec, new=new, shared=shared) as (task, lock_fds), ExitStack() as guards:
             workdir = Path(task.workdir)
             if relocate_from is not None:
                 self._guard_unused_enrollment(task, relocate_from, guards)
@@ -418,6 +433,8 @@ class BatonrunService:
                 if session_id is not None and session_id != task.active_session_id:
                     raise RuntimeError(f"Task {task.task_id} no longer verifies native session '{session_id}'.")
                 session_id = task.active_session_id
+            if action == "resume" and adapter.name == "codex":
+                history_warning = self._resume_warning(adapter, task, session_id)
             reservation = self._new_turn(task, action, adapter.name, prompt, session_id)
             reservation.model_settings = ModelSettings(requested_model=model, requested_effort=effort)
             reservation.permission = permission
@@ -428,8 +445,8 @@ class BatonrunService:
                 reservation.seed_summary_truncated = seed.truncated if seed else False
             if history_warning:
                 reservation.warnings.append(history_warning)
-                print(display_text(f"WARNING: {history_warning}"), file=sys.stderr, flush=True)
-            with self.store.running_turn(reservation, new_task=task if new else None, relocate_from=relocate_from) as turn:
+            with self.store.running_turn(reservation, new_task=task if new else None, relocate_from=relocate_from,
+                                         auto_done=options.auto_done) as turn:
                 guards.close()  # A committed first turn makes the destination authoritative.
                 if stream_stderr:
                     print(display_text(f"Task {task.task_id}, turn {turn.turn_number}, workdir {workdir}"),
@@ -472,7 +489,7 @@ class BatonrunService:
                             context.enter_context(native_reply_file(last_msg))
                         self.store.record_dispatch(turn, reopen=action == "resume" and (reopen or permission != "read-only"))
                         self._run_worker(turn, adapter, workdir, spec.stdin_text, last_msg, deadline,
-                                         idle_timeout_sec, stream_stderr, lock_fd, phases, options)
+                                         idle_timeout_sec, stream_stderr, lock_fds, phases, options)
                         try:
                             evidence = collect_evidence(before, workdir, diff_output_path=prefix.with_suffix(".diff"))
                             if not evidence.is_git_repo:
@@ -493,7 +510,7 @@ class BatonrunService:
 
     def _run_worker(
         self, turn: TurnRecord, adapter: BaseAdapter, workdir: Path, stdin_text: str | None,
-        last_msg: Path, deadline: float | None, idle_timeout_sec: float, stream_stderr: bool, lock_fd: int,
+        last_msg: Path, deadline: float | None, idle_timeout_sec: float, stream_stderr: bool, lock_fds: tuple[int, ...],
         phases: PhaseLimits, options: ProcessOptions,
     ) -> None:
         parser = adapter.run_parser(workdir, stdin_text)
@@ -503,11 +520,6 @@ class BatonrunService:
             caution = (f"High effort with {reasoning_limit:g}s reasoning idle limit. For long replies, consider "
                        "--reasoning-idle-timeout 900 or 0 with a total timeout.")
             turn.warnings.append(caution)
-            if phases.heartbeat:
-                print(json.dumps(dict(event="warning", task_id=turn.task_id, turn_number=turn.turn_number,
-                                      message=caution)), file=sys.stderr, flush=True)
-            else:
-                print(f"WARNING: {caution}", file=sys.stderr, flush=True)
 
         def bind_session(sid: str | None) -> None:
             if not sid or turn.errors:
@@ -518,9 +530,10 @@ class BatonrunService:
             elif sid != turn.session_id_after:
                 self.store.record_session_conflict(turn, sid)
 
-        def observe(line: str) -> None:
-            parser.feed(line)
+        def observe(line: str) -> bool:
+            productive = parser.feed(line)
             bind_session(parser.parsed.session_id)
+            return productive
 
         def publish_model() -> None:
             if turn.session_id_after and turn.session_id_after == parser.parsed.session_id:
@@ -530,12 +543,15 @@ class BatonrunService:
 
         try:
             with TurnControl(turn, deadline, parser, grace=phases.grace, max_grace=phases.max_grace,
-                             heartbeat_sec=phases.heartbeat, on_publish=publish_model) as control:
+                             heartbeat_sec=phases.heartbeat, heartbeat_file=options.heartbeat_file,
+                             on_publish=publish_model) as control:
+                for warning in tuple(turn.warnings):
+                    control.warn(warning)
                 result = run_process(turn.command, cwd=workdir, stdin_text=stdin_text,
                                      stdout_log=Path(turn.stdout_log), stderr_log=Path(turn.stderr_log),
                                      timeout_sec=self._remaining(deadline), idle_timeout_sec=idle_timeout_sec,
                                      control=control, options=options, tool_idle_sec=phases.tool, reasoning_idle_sec=phases.reasoning,
-                                     stream_stderr=stream_stderr, on_stdout_line=observe, pass_fds=(lock_fd,),
+                                     stream_stderr=stream_stderr, on_stdout_line=observe, pass_fds=lock_fds,
                                      on_stderr_line=parser.stderr_line if adapter.name == "codex" else None)
         except TimeoutError as exc:
             turn.status, turn.exit_code, turn.timeout_reason = "timeout", -124, "total"
@@ -565,6 +581,8 @@ class BatonrunService:
             turn.warnings.append(f"Codex write may restrict localhost listeners. Review the test, then run "
                                  f"batonrun check {turn.task_id} -- COMMAND where binding is allowed.")
         turn.warnings.extend(parsed.warnings)
+        if re.search(r"sandbox:/+", parsed.final_message, re.I):
+            turn.warnings.append("Worker reply contains a sandbox: link. Request a verified absolute local path.")
         turn.errors.extend(parsed.errors)
         if turn.action == "fork" and not turn.session_id_after:
             turn.errors.append("Fork did not return a distinct child session ID; this task cannot be resumed.")
@@ -779,12 +797,15 @@ class BatonrunService:
                 history_warning=history_warning, task_id_file=task_id_file,
             )
 
+    @staticmethod
+    def _verified_report(turn: TurnRecord | None, sid: str) -> bool:
+        return bool(turn and turn.status == "ok" and turn.session_id_after == sid and turn.summary.strip())
+
     def _auto_report(self, adapter: BaseAdapter, sid: str, budget: int) -> tuple[str, str, str | None, bool]:
         task, count = self.store.source_history(adapter.name, sid)
         if task and count:
             latest = self.store.get_turn(task.task_id, worker_only=True)
-            if (latest is None or latest.status != "ok" or latest.session_id_after != sid
-                    or not latest.summary.strip()):
+            if latest is None or not self._verified_report(latest, sid):
                 raise ValueError("The latest tracked worker turn has no verified successful handoff. "
                                  "Inspect its evidence and use --seed-summary FILE.")
             if adapter.name != "agy":
@@ -802,8 +823,24 @@ class BatonrunService:
         return (transcript.messages[-1].text, transcript.info.session_id,
                 transcript.info.extra.get("history_warning"), transcript.truncated)
 
+    def _resume_warning(self, adapter: BaseAdapter, task: TaskRecord, sid: str) -> str | None:
+        # Log size is a hint, not a token count. Prefer actual evidence of a stalled turn.
+        previous = self.store.get_turn(task.task_id, worker_only=True) if task.turns_count else None
+        stalled = previous and activity_fields(previous).get("stalled_reconnect_loop")
+        budget = 2560 * 1024
+        try:
+            # A zero read budget gets the size from fstat without decoding a rollout.
+            size, _ = adapter.history_size(sid, 0, 1)
+        except (OSError, sqlite3.Error, ValueError):
+            size = 0
+        if not stalled and size <= budget:
+            return None
+        reason = "Previous reconnect loop" if stalled else f"Large resume log ({size:,} bytes)"
+        seed = "--auto-seed" if self._verified_report(previous, sid) else "--seed-summary FILE"
+        return f"{reason}. If progress stalls, split into smaller start tasks or fork with {seed}."
+
     def _fork_warning(self, adapter: BaseAdapter, sid: str) -> str | None:
-        _, turns = self.store.source_history(adapter.name, sid)
+        source, turns = self.store.source_history(adapter.name, sid)
         size = 0
         if turns <= 3:
             try:
@@ -813,8 +850,13 @@ class BatonrunService:
                 pass  # Optional size diagnostics cannot prevent a native fork.
         if size > 256 * 1024 or turns > 3:
             reason = f"{size:,} bytes" if size > 256 * 1024 else f"at least {turns} worker/user turns"
+            seed = "--auto-seed or --seed-summary FILE"
+            if source and source.turns_count:
+                previous = self.store.get_turn(source.task_id, worker_only=True)
+                if not self._verified_report(previous, sid):
+                    seed = "--seed-summary FILE"
             return (f"Large fork source ({reason}). Native fork inherits its history. "
-                    "Use --auto-seed or --seed-summary FILE for a smaller independent session.")
+                    f"Use {seed} for a smaller independent session.")
         return None
 
     def resume_task(
@@ -951,7 +993,7 @@ class BatonrunService:
         if task is None:
             raise KeyError(f"Task not found: {task_id}")
         previous_turn = task.turns_count
-        with self._locked_task(task, deadline, lock_wait_sec) as (task, lock_fd):
+        with self._locked_task(task, deadline, lock_wait_sec) as (task, lock_fds):
             if repeat:
                 if previous_turn != task.turns_count:
                     raise RuntimeError(f"Task {task.task_id} changed while waiting. Inspect it before repeating a check.")
@@ -961,18 +1003,19 @@ class BatonrunService:
                     raise ValueError(f"Invalid saved command for {task.task_id}. Provide a new check command.")
             pending = self._new_turn(task, "check", "check", shlex.join(command), task.active_session_id)
             pending.command = command
-            with self.store.running_turn(pending) as turn:
+            with self.store.running_turn(pending, auto_done=options.auto_done) as turn:
                 if stream_stderr:
                     print(display_text(f"Task {task.task_id}, turn {turn.turn_number}, workdir {task.workdir}"),
                           file=sys.stderr, flush=True)
                 turn.evidence_status = "not_applicable"
                 try:
-                    with TurnControl(turn, deadline, heartbeat_sec=heartbeat_sec) as control:
+                    with TurnControl(turn, deadline, heartbeat_sec=heartbeat_sec,
+                                     heartbeat_file=options.heartbeat_file) as control:
                         result = run_process(
                             command, cwd=Path(task.workdir), stdout_log=Path(turn.stdout_log),
                             stderr_log=Path(turn.stderr_log), timeout_sec=self._remaining(deadline),
                             control=control, options=options, tool_idle_sec=tool_idle_timeout_sec,
-                            idle_timeout_sec=idle_timeout_sec, pass_fds=(lock_fd,), stream_stderr=stream_stderr,
+                            idle_timeout_sec=idle_timeout_sec, pass_fds=lock_fds, stream_stderr=stream_stderr,
                         )
                 except TimeoutError as exc:
                     turn.status, turn.exit_code, turn.timeout_reason = "timeout", -124, "total"
@@ -1017,6 +1060,7 @@ class BatonrunService:
         next_report = time.monotonic() + interval
         fields = progress_fields(turn, alerts)
         yield self._progress(task, turn, fields)
+        stalled = fields.get("stalled_reconnect_loop", False)
         while turn and turn.status == "running":
             # Pin this turn. Between reports only read metadata and the small live sidecars.
             remaining = min((v for v in (fields["remaining_sec"], fields["idle_remaining_sec"])
@@ -1026,7 +1070,9 @@ class BatonrunService:
             task, turn = self.store.current_turn(task.task_id, turn.turn_number)
             now = time.monotonic()
             fields = progress_fields(turn, alerts)
-            if turn.status != "running" or now >= next_report or fields["timeout_alert"]:
+            alert = fields.get("stalled_reconnect_loop", False) and not stalled
+            stalled = fields.get("stalled_reconnect_loop", False)
+            if turn.status != "running" or now >= next_report or fields["timeout_alert"] or alert:
                 if now >= next_report:
                     next_report = now + interval
                 yield self._progress(task, turn, fields)
